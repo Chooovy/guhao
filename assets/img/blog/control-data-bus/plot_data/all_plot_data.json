@@ -1,0 +1,1773 @@
+{
+  "meta": {
+    "blog_title": "Harvard Residuals: Separating Control and Data Buses in Transformers",
+    "blog_post_path": "_posts/2026-12-15-control-data-bus-zh.html",
+    "exported_at": "2026-12-15T21:33:00+08:00",
+    "terminology_rules": {
+      "use": [
+        "Harvard Residuals",
+        "Harvard AttnRes",
+        "Harvard HC (1C+3S)",
+        "Harvard HC (1C+7S)",
+        "Block AttnRes",
+        "Std Transformer",
+        "Std 4-Stream iHC",
+        "Control Bus (B_C)",
+        "Data Bus (B_D)",
+        "G (Gated Attn)"
+      ],
+      "avoid": [
+        "1-Pass",
+        "2-Track",
+        "ALF",
+        "u50",
+        "u100",
+        "Loom",
+        "B_S",
+        "B_P",
+        "W_g",
+        "full_grad"
+      ]
+    }
+  },
+  "palette": {
+    "reference_images": [
+      "../color.png",
+      "../inkling_color.png"
+    ],
+    "data_bus_blue": "#2454C6",
+    "data_bus_blue_light": "#6B93E8",
+    "control_bus_violet": "#5B43D6",
+    "control_bus_violet_light": "#8A77E8",
+    "muted_slate_baseline": "#74899D",
+    "ink_charcoal": "#1C1D20",
+    "ink_secondary": "#444746",
+    "grid_line": "#E5E7EB",
+    "soft_card": "#F5F7FA",
+    "background": "#FFFFFF",
+    "negative_red": "#B3261E",
+    "accent_teal": "#1F6E5C"
+  },
+  "fig1_probe": {
+    "description": "Standard autoregressive 134M 12-layer probe when relaxing y=F(x) via zero-init AttnRes per projection.",
+    "panel_a_attention_linear_cka_with_h0": {
+      "depth_bands": [
+        "Shallow (L0-L3)",
+        "Middle (L4-L7)",
+        "Deep (L8-L11)"
+      ],
+      "V_attnres_data_bus": [
+        0.84,
+        0.55,
+        0.79
+      ],
+      "V_std_single_stream": [
+        0.77,
+        0.6,
+        0.58
+      ],
+      "K_attnres_bridge": [
+        0.7,
+        0.49,
+        0.51
+      ],
+      "Q_attnres_control_bus": [
+        0.7,
+        0.45,
+        0.31
+      ]
+    },
+    "panel_b_swiglu_ffn_h0_weight_pct": {
+      "layers": [
+        "L0",
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6",
+        "L7",
+        "L8",
+        "L9",
+        "L10",
+        "L11"
+      ],
+      "W_gate_free_symmetric_pct": [
+        2.3,
+        1.4,
+        9.9,
+        3.6,
+        5.5,
+        20.5,
+        29.7,
+        42.6,
+        54.0,
+        41.8,
+        35.5,
+        30.2
+      ],
+      "W_up_free_symmetric_pct": [
+        85.7,
+        64.6,
+        14.2,
+        67.0,
+        75.4,
+        43.7,
+        78.9,
+        54.0,
+        46.3,
+        55.9,
+        49.5,
+        21.8
+      ],
+      "W_up_only_gate_on_hcur_pct": [
+        94.2,
+        71.5,
+        57.8,
+        84.4,
+        68.8,
+        76.5,
+        80.9,
+        71.3,
+        70.4,
+        68.8,
+        65.7,
+        20.3
+      ]
+    }
+  },
+  "table1_factorial_2x2_134m": {
+    "setup": "Standard autoregressive pretraining, 134M (12L, d=768), 13.8B tokens, 0% extra model FLOPs.",
+    "baseline_macro_bpb": 1.1306,
+    "rows": [
+      {
+        "name": "Channel Slice [512D|256C]",
+        "write": "1-bus sliced",
+        "read": "channel split",
+        "params_m": 134.2,
+        "val_nll": 2.5011,
+        "macro_bpb": 1.1752,
+        "code": 0.7061,
+        "math": 0.931,
+        "qa": 1.3095
+      },
+      {
+        "name": "Block AttnRes (Baseline)",
+        "write": "1-bus",
+        "read": "shared",
+        "params_m": 134.13,
+        "val_nll": 2.4356,
+        "macro_bpb": 1.1306,
+        "code": 0.6739,
+        "math": 0.8983,
+        "qa": 1.2548
+      },
+      {
+        "name": "RD-AttnRes (QK|V)",
+        "write": "1-bus",
+        "read": "QK|V only",
+        "params_m": 134.14,
+        "val_nll": 2.4304,
+        "macro_bpb": 1.1331,
+        "code": 0.6688,
+        "math": 0.8937,
+        "qa": 1.2596
+      },
+      {
+        "name": "Read-Only (5-Role)",
+        "write": "1-bus",
+        "read": "5-role",
+        "params_m": 134.17,
+        "val_nll": 2.4259,
+        "macro_bpb": 1.1336,
+        "code": 0.6708,
+        "math": 0.8919,
+        "qa": 1.2593
+      },
+      {
+        "name": "Write-Only (Dual-Bus HC+AttnRes)",
+        "write": "2-bus (B_D, B_C)",
+        "read": "shared",
+        "params_m": 134.16,
+        "val_nll": 2.4295,
+        "macro_bpb": 1.1323,
+        "code": 0.6738,
+        "math": 0.8934,
+        "qa": 1.2574
+      },
+      {
+        "name": "Harvard AttnRes (Free Learn)",
+        "write": "2-bus (B_D, B_C)",
+        "read": "5-role",
+        "params_m": 134.19,
+        "val_nll": 2.4168,
+        "macro_bpb": 1.1226,
+        "code": 0.661,
+        "math": 0.8834,
+        "qa": 1.2485
+      },
+      {
+        "name": "Harvard AttnRes (LM-Head Isolated B_D)",
+        "write": "2-bus (LM Head on B_C only)",
+        "read": "5-role",
+        "params_m": 134.19,
+        "val_nll": 2.4229,
+        "macro_bpb": 1.122,
+        "code": 0.664,
+        "math": 0.8882,
+        "qa": 1.2466
+      }
+    ]
+  },
+  "table2_dense_scaling_tpp50": {
+    "setup": "Standard autoregressive pretraining, iso-TPP = 50 (single epoch, 0% extra model FLOPs).",
+    "scales": [
+      {
+        "scale": "60M",
+        "params_m": 60.0,
+        "tokens_b": 1.36,
+        "status": "complete",
+        "std_transformer": {
+          "val_nll": 2.8115,
+          "macro_bpb": 1.4222,
+          "code": 0.9278,
+          "math": 1.1063,
+          "qa": 1.5621
+        },
+        "block_attnres": {
+          "val_nll": 2.7877,
+          "macro_bpb": 1.4001,
+          "code": 0.908,
+          "math": 1.0903,
+          "qa": 1.5389
+        },
+        "harvard_attnres": {
+          "val_nll": 2.7587,
+          "macro_bpb": 1.3833,
+          "code": 0.8801,
+          "math": 1.0728,
+          "qa": 1.5247
+        }
+      },
+      {
+        "scale": "134M",
+        "params_m": 134.1,
+        "tokens_b": 4.25,
+        "status": "complete",
+        "std_transformer": {
+          "val_nll": 2.5285,
+          "macro_bpb": 1.2182,
+          "code": 0.736,
+          "math": 0.9468,
+          "qa": 1.3515
+        },
+        "block_attnres": {
+          "val_nll": 2.4923,
+          "macro_bpb": 1.1723,
+          "code": 0.7186,
+          "math": 0.9253,
+          "qa": 1.297
+        },
+        "harvard_attnres": {
+          "val_nll": 2.4763,
+          "macro_bpb": 1.1692,
+          "code": 0.6986,
+          "math": 0.9149,
+          "qa": 1.2984
+        }
+      },
+      {
+        "scale": "271M",
+        "params_m": 271.1,
+        "tokens_b": 10.3,
+        "status": "complete",
+        "std_transformer": {
+          "val_nll": 2.3283,
+          "macro_bpb": 1.0595,
+          "code": 0.6105,
+          "math": 0.8442,
+          "qa": 1.1805
+        },
+        "block_attnres": {
+          "val_nll": 2.2958,
+          "macro_bpb": 1.0324,
+          "code": 0.5902,
+          "math": 0.8245,
+          "qa": 1.1512
+        },
+        "harvard_attnres": {
+          "val_nll": 2.2826,
+          "macro_bpb": 1.0218,
+          "code": 0.5847,
+          "math": 0.8131,
+          "qa": 1.1395
+        }
+      },
+      {
+        "scale": "778M",
+        "params_m": 778.0,
+        "tokens_b": 34.0,
+        "status": "in_progress",
+        "std_transformer": {
+          "status": "running",
+          "last_step": 14000,
+          "max_steps": 64804,
+          "val_nll": null,
+          "macro_bpb": null
+        },
+        "block_attnres": {
+          "status": "complete",
+          "val_nll": 2.0581,
+          "macro_bpb": 0.8572,
+          "code": 0.458,
+          "math": 0.6782,
+          "qa": 0.9637
+        },
+        "harvard_attnres": {
+          "status": "running",
+          "last_step": 62025,
+          "max_steps": 64804,
+          "step_60k_nll": 2.0785,
+          "vs_attnres_step_60k_nll": 2.0916,
+          "val_nll": null,
+          "macro_bpb": null
+        }
+      }
+    ]
+  },
+  "table3_latent_feedback_134m": {
+    "setup": "Latent Feedback, 134M (134.72M-134.78M, <0.05% param diff), 13.8B tokens, 1x decode.",
+    "rows": [
+      {
+        "name": "Latent Feedback Baseline",
+        "reads_t_minus_1": "All shared",
+        "carry": "1-bus",
+        "val_nll": 2.4021,
+        "macro_bpb": 1.1011,
+        "code": 0.65,
+        "math": 0.8701,
+        "qa": 1.2238
+      },
+      {
+        "name": "Reverse Isolation (Neg. Ctrl)",
+        "reads_t_minus_1": "V, W_up only",
+        "carry": "1-bus",
+        "val_nll": 2.3924,
+        "macro_bpb": 1.0942,
+        "code": 0.6428,
+        "math": 0.8693,
+        "qa": 1.2156
+      },
+      {
+        "name": "5-Role Free Learn (No Isolation)",
+        "reads_t_minus_1": "All 5 free",
+        "carry": "1-bus",
+        "val_nll": 2.391,
+        "macro_bpb": 1.0933,
+        "code": 0.6413,
+        "math": 0.8672,
+        "qa": 1.2147
+      },
+      {
+        "name": "Q, W_gate Only",
+        "reads_t_minus_1": "Q, W_gate",
+        "carry": "1-bus",
+        "val_nll": 2.3825,
+        "macro_bpb": 1.0839,
+        "code": 0.6384,
+        "math": 0.8617,
+        "qa": 1.2039
+      },
+      {
+        "name": "Control Ports Only (Q, K, W_gate)",
+        "reads_t_minus_1": "Q, K, W_gate",
+        "carry": "1-bus",
+        "val_nll": 2.3796,
+        "macro_bpb": 1.0826,
+        "code": 0.6345,
+        "math": 0.862,
+        "qa": 1.2031
+      },
+      {
+        "name": "Harvard AttnRes (B_C carry only)",
+        "reads_t_minus_1": "Q, K, W_gate",
+        "carry": "2-bus (B_C only)",
+        "val_nll": 2.3767,
+        "macro_bpb": 1.0799,
+        "code": 0.6332,
+        "math": 0.8583,
+        "qa": 1.2008
+      },
+      {
+        "name": "Harvard AttnRes (B_D + B_C carry)",
+        "reads_t_minus_1": "Q, K, W_gate",
+        "carry": "2-bus (B_D & B_C)",
+        "val_nll": 2.3765,
+        "macro_bpb": 1.079,
+        "code": 0.6328,
+        "math": 0.8552,
+        "qa": 1.2
+      }
+    ]
+  },
+  "table4_o1_standard_tpp50": {
+    "setup": "Standard autoregressive pretraining, iso-TPP = 50, strictly aligned 4 streams O(1) depth memory. COMPLETE across 60M -> 134M -> 271M!",
+    "scales": [
+      {
+        "scale": "60M",
+        "tokens_b": 1.36,
+        "status": "complete",
+        "std_ihc_4stream": {
+          "val_nll": 2.7839,
+          "macro_bpb": 1.4101,
+          "code": 0.904805632398023,
+          "math": 1.099730744885703,
+          "qa": 1.5519054190072825
+        },
+        "harvard_hc_1c3s": {
+          "val_nll": 2.7503,
+          "macro_bpb": 1.3749,
+          "code": 0.874922301330828,
+          "math": 1.072666506016327,
+          "qa": 1.514795919331115
+        },
+        "ref_harvard_attnres_OL": {
+          "val_nll": 2.7587,
+          "macro_bpb": 1.3833
+        }
+      },
+      {
+        "scale": "134M",
+        "tokens_b": 4.25,
+        "status": "complete",
+        "std_ihc_4stream": {
+          "params_m": 134.7,
+          "val_nll": 2.4959,
+          "macro_bpb": 1.1859,
+          "code": 0.7124762655105689,
+          "math": 0.9323773711690638,
+          "qa": 1.3157166565872667
+        },
+        "harvard_hc_1c3s": {
+          "params_m": 134.37,
+          "val_nll": 2.4763,
+          "macro_bpb": 1.1696,
+          "code": 0.7023867155796951,
+          "math": 0.9104030670644683,
+          "qa": 1.2983788753021526
+        },
+        "ref_harvard_attnres_OL": {
+          "params_m": 134.19,
+          "val_nll": 2.4763,
+          "macro_bpb": 1.1692
+        }
+      },
+      {
+        "scale": "271M",
+        "tokens_b": 10.3,
+        "status": "complete",
+        "std_ihc_4stream": {
+          "val_nll": 2.299,
+          "macro_bpb": 1.0407,
+          "code": 0.5911985592982748,
+          "math": 0.8270648178929481,
+          "qa": 1.161597294288647
+        },
+        "harvard_hc_1c3s": {
+          "val_nll": 2.2854,
+          "macro_bpb": 1.0208,
+          "code": 0.5822963985428821,
+          "math": 0.8127077094441189,
+          "qa": 1.1386814501689786
+        },
+        "ref_harvard_attnres_OL": {
+          "val_nll": 2.2826,
+          "macro_bpb": 1.0218
+        }
+      }
+    ]
+  },
+  "table5_o1_latent_feedback_134m": {
+    "setup": "Latent Feedback O(1) architecture evolution, 134M, 13.8B tokens.",
+    "rows": [
+      {
+        "name": "Std 4-Stream iHC (mean collapse)",
+        "memory": "O(1)",
+        "streams": 4,
+        "val_nll": 2.4357,
+        "macro_bpb": 1.1381
+      },
+      {
+        "name": "Std 8-Stream iHC (no collapse)",
+        "memory": "O(1)",
+        "streams": 8,
+        "val_nll": 2.3924,
+        "macro_bpb": 1.1059,
+        "code": 0.6489,
+        "math": 0.8763,
+        "qa": 1.2297
+      },
+      {
+        "name": "Symmetric Split (8 streams)",
+        "memory": "O(1)",
+        "streams": 8,
+        "val_nll": 2.3856,
+        "macro_bpb": 1.0985,
+        "code": 0.6383,
+        "math": 0.8705,
+        "qa": 1.2244
+      },
+      {
+        "name": "Harvard HC (1C+3S, 4 streams)",
+        "memory": "O(1)",
+        "streams": 4,
+        "val_nll": 2.3837,
+        "macro_bpb": 1.0933,
+        "code": 0.6358,
+        "math": 0.8661,
+        "qa": 1.2171
+      },
+      {
+        "name": "Harvard HC (1C+7S, 8 streams)",
+        "memory": "O(1)",
+        "streams": 8,
+        "val_nll": 2.3813,
+        "macro_bpb": 1.0837,
+        "code": 0.6392,
+        "math": 0.8669,
+        "qa": 1.2038
+      },
+      {
+        "name": "Ref: O(L) Latent Feedback Baseline",
+        "memory": "O(L)",
+        "streams": null,
+        "val_nll": 2.4021,
+        "macro_bpb": 1.1011,
+        "code": 0.65,
+        "math": 0.8701,
+        "qa": 1.2238
+      },
+      {
+        "name": "Ref: O(L) Q, W_gate Isolated",
+        "memory": "O(L)",
+        "streams": null,
+        "val_nll": 2.3825,
+        "macro_bpb": 1.0839,
+        "code": 0.6384,
+        "math": 0.8617,
+        "qa": 1.2039
+      }
+    ]
+  },
+  "table6_moe": {
+    "pilot_220m_a134m_lf": {
+      "setup": "8 experts top-2 + 1 shared, Latent Feedback, 13.8B tokens",
+      "baseline": {
+        "val_nll": 2.3359,
+        "macro_bpb": 1.055,
+        "code": 0.6052,
+        "math": 0.8319,
+        "qa": 1.1768
+      },
+      "harvard_attnres": {
+        "val_nll": 2.3126,
+        "macro_bpb": 1.0317,
+        "code": 0.5858,
+        "math": 0.8167,
+        "qa": 1.152
+      },
+      "router_audit": {
+        "h0_weight_pct": 27.1,
+        "prev_step_weight_pct": 27.2
+      }
+    },
+    "fine_grained_128e_standard": {
+      "1.0B-A135M": {
+        "tokens_b": 13.5,
+        "max_steps": 25750,
+        "block_attnres": {
+          "status": "complete",
+          "val_nll": 2.2203,
+          "macro_bpb": 0.9792,
+          "code": 0.5268,
+          "math": 0.7678,
+          "qa": 1.1005
+        },
+        "harvard_attnres": {
+          "status": "running",
+          "last_step": 3650,
+          "step_2k_nll": 2.621,
+          "vs_attnres_step_2k_nll": 2.6328
+        },
+        "std_transformer": {
+          "status": "queued"
+        }
+      },
+      "3.4B-A286M": {
+        "tokens_b": 28.7,
+        "max_steps": 27370,
+        "harvard_attnres": {
+          "status": "queued"
+        },
+        "block_attnres": {
+          "status": "queued"
+        },
+        "std_transformer": {
+          "status": "queued"
+        }
+      }
+    }
+  },
+  "internal_weight_audits": {
+    "write_gate_ratios_harvard_attnres": {
+      "attention_bc_over_bd_mean": 1.69,
+      "mlp_l11_bc_over_bd": 3.41
+    },
+    "control_attention_to_prev_bd_pct": [
+      28.0,
+      30.0
+    ],
+    "carry_vec_1c3s": {
+      "S0": 0.402,
+      "S1": 0.019,
+      "S2": 0.008,
+      "C": -0.059
+    },
+    "carry_vec_1c7s_C": -0.077,
+    "s4_h0_cosine_at_L11_1c7s": 0.769
+  },
+  "eval_curves": {
+    "p14-134m-1pass-2track-5role-u50-s0": {
+      "cluster": "SH",
+      "last_step": 8102,
+      "final_eval_nll": 2.476276,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 2.882808,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.741673,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.679168,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.642123,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.616747,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.598978,
+          "tokens": null
+        },
+        {
+          "step": 7000,
+          "eval_nll": 2.554088,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.479215,
+          "tokens": null
+        },
+        {
+          "step": 8102,
+          "eval_nll": 2.476276,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.6986006461691376,
+        "suite/math": 0.9149498462650956,
+        "suite/qa": 1.2983886857232199,
+        "suite/overall_macro_bpb": 1.169213964367858,
+        "suite/suite_macro_bpb": 0.970646392719151
+      }
+    },
+    "p14-134m-1pass-attnres-u50-s0": {
+      "cluster": "SH",
+      "last_step": 8102,
+      "final_eval_nll": 2.492343,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 2.89361,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.75314,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.692162,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.656034,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.633566,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.615901,
+          "tokens": null
+        },
+        {
+          "step": 7000,
+          "eval_nll": 2.571857,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.495456,
+          "tokens": null
+        },
+        {
+          "step": 8102,
+          "eval_nll": 2.492343,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.7186325293989454,
+        "suite/math": 0.9253092391873009,
+        "suite/qa": 1.2970032262976896,
+        "suite/overall_macro_bpb": 1.1723160597761404,
+        "suite/suite_macro_bpb": 0.9803149982946454
+      }
+    },
+    "p14-134m-1pass-transformer-u50-s0": {
+      "cluster": "SH",
+      "last_step": 8102,
+      "final_eval_nll": 2.528483,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 2.938963,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.794574,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.732028,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.694781,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.672293,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.655157,
+          "tokens": null
+        },
+        {
+          "step": 7000,
+          "eval_nll": 2.608614,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.531675,
+          "tokens": null
+        },
+        {
+          "step": 8102,
+          "eval_nll": 2.528483,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.7359988827874876,
+        "suite/math": 0.9468158644530031,
+        "suite/qa": 1.351508560071164,
+        "suite/overall_macro_bpb": 1.2182284432113752,
+        "suite/suite_macro_bpb": 1.0114411024372183
+      }
+    },
+    "p14-271m-1pass-2track-5role-u50-s0": {
+      "cluster": "SH",
+      "last_step": 19604,
+      "final_eval_nll": 2.282586,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.657592,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.539356,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.489222,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.458308,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.437913,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.422589,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.411654,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.395463,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.328448,
+          "tokens": null
+        },
+        {
+          "step": 19604,
+          "eval_nll": 2.282586,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.5846544383681278,
+        "suite/math": 0.8131142554015734,
+        "suite/qa": 1.1395331309241137,
+        "suite/overall_macro_bpb": 1.021848476912907,
+        "suite/suite_macro_bpb": 0.8457672748979382
+      }
+    },
+    "p14-271m-1pass-attnres-u50-s0": {
+      "cluster": "SH",
+      "last_step": 19604,
+      "final_eval_nll": 2.295811,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.67368,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.552659,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.502353,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.472138,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.452592,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.43867,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.427423,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.411616,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.343099,
+          "tokens": null
+        },
+        {
+          "step": 19604,
+          "eval_nll": 2.295811,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.5902214946008791,
+        "suite/math": 0.8244739155725256,
+        "suite/qa": 1.1511848243235663,
+        "suite/overall_macro_bpb": 1.0324207910576182,
+        "suite/suite_macro_bpb": 0.8552934114989904
+      }
+    },
+    "p14-271m-1pass-transformer-u50-s0": {
+      "cluster": "SH",
+      "last_step": 19604,
+      "final_eval_nll": 2.328283,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.716195,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.592239,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.540662,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.508911,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.489388,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.473116,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.462024,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.44511,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.375848,
+          "tokens": null
+        },
+        {
+          "step": 19604,
+          "eval_nll": 2.328283,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.6104848470731857,
+        "suite/math": 0.8442270551109479,
+        "suite/qa": 1.180476824740919,
+        "suite/overall_macro_bpb": 1.0595264030611324,
+        "suite/suite_macro_bpb": 0.8783962423083508
+      }
+    },
+    "p14-60m-1pass-2track-5role-u50-s0": {
+      "cluster": "SH",
+      "last_step": 5202,
+      "final_eval_nll": 2.758739,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 3.133231,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.980129,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.916394,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.880045,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.773842,
+          "tokens": null
+        },
+        {
+          "step": 5202,
+          "eval_nll": 2.758739,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.8801305079480268,
+        "suite/math": 1.0728430401957985,
+        "suite/qa": 1.5246663897264954,
+        "suite/overall_macro_bpb": 1.3832999199970846,
+        "suite/suite_macro_bpb": 1.1592133126234403
+      }
+    },
+    "p14-60m-1pass-attnres-u50-s0": {
+      "cluster": "SH",
+      "last_step": 5202,
+      "final_eval_nll": 2.78775,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 3.168575,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 3.012646,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.948383,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.911117,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.803222,
+          "tokens": null
+        },
+        {
+          "step": 5202,
+          "eval_nll": 2.78775,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.9080429112820058,
+        "suite/math": 1.0902591974745401,
+        "suite/qa": 1.5389028540399259,
+        "suite/overall_macro_bpb": 1.4001244640549886,
+        "suite/suite_macro_bpb": 1.1790683209321573
+      }
+    },
+    "p14-60m-1pass-transformer-u50-s0": {
+      "cluster": "SH",
+      "last_step": 5202,
+      "final_eval_nll": 2.811492,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 3.192037,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 3.037333,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.973125,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.937079,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.827559,
+          "tokens": null
+        },
+        {
+          "step": 5202,
+          "eval_nll": 2.811492,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.9278430514674859,
+        "suite/math": 1.1062776703235848,
+        "suite/qa": 1.5620651096109346,
+        "suite/overall_macro_bpb": 1.4222418877784853,
+        "suite/suite_macro_bpb": 1.1987286104673351
+      }
+    },
+    "p14-778m-1pass-attnres-u50-s0": {
+      "cluster": "SH",
+      "last_step": 64808,
+      "final_eval_nll": 2.058082,
+      "eval_curve": [
+        {
+          "step": 4000,
+          "eval_nll": 2.447596,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.332341,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.27969,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.248759,
+          "tokens": null
+        },
+        {
+          "step": 20000,
+          "eval_nll": 2.22657,
+          "tokens": null
+        },
+        {
+          "step": 24000,
+          "eval_nll": 2.210667,
+          "tokens": null
+        },
+        {
+          "step": 28000,
+          "eval_nll": 2.198231,
+          "tokens": null
+        },
+        {
+          "step": 32000,
+          "eval_nll": 2.188642,
+          "tokens": null
+        },
+        {
+          "step": 36000,
+          "eval_nll": 2.180166,
+          "tokens": null
+        },
+        {
+          "step": 40000,
+          "eval_nll": 2.17267,
+          "tokens": null
+        },
+        {
+          "step": 44000,
+          "eval_nll": 2.166901,
+          "tokens": null
+        },
+        {
+          "step": 48000,
+          "eval_nll": 2.161742,
+          "tokens": null
+        },
+        {
+          "step": 52000,
+          "eval_nll": 2.157464,
+          "tokens": null
+        },
+        {
+          "step": 56000,
+          "eval_nll": 2.125979,
+          "tokens": null
+        },
+        {
+          "step": 60000,
+          "eval_nll": 2.091572,
+          "tokens": null
+        },
+        {
+          "step": 64000,
+          "eval_nll": 2.06093,
+          "tokens": null
+        },
+        {
+          "step": 64808,
+          "eval_nll": 2.058082,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.45796646759056214,
+        "suite/math": 0.6781613084660728,
+        "suite/qa": 0.9636702142074897,
+        "suite/overall_macro_bpb": 0.857184585529402,
+        "suite/suite_macro_bpb": 0.6999326634213748
+      }
+    },
+    "p14-778m-1pass-transformer-u50-s0": {
+      "cluster": "SH",
+      "last_step": 14000,
+      "final_eval_nll": 2.315733,
+      "eval_curve": [
+        {
+          "step": 4000,
+          "eval_nll": 2.48831,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.369175,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.315733,
+          "tokens": null
+        }
+      ],
+      "task_bpb": null
+    },
+    "p15-134m-1pass-1c3s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 8102,
+      "final_eval_nll": 2.476281,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 2.853154,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.721912,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.664303,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.631434,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.609544,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.593645,
+          "tokens": null
+        },
+        {
+          "step": 7000,
+          "eval_nll": 2.550527,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.479021,
+          "tokens": null
+        },
+        {
+          "step": 8102,
+          "eval_nll": 2.476281,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.7023867155796951,
+        "suite/math": 0.9104030670644683,
+        "suite/qa": 1.2983788753021526,
+        "suite/overall_macro_bpb": 1.1695744561059096,
+        "suite/suite_macro_bpb": 0.970389552648772
+      }
+    },
+    "p15-134m-1pass-ihc4s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 8102,
+      "final_eval_nll": 2.49591,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 2.893739,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.756022,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.695172,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.658584,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.635228,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.61933,
+          "tokens": null
+        },
+        {
+          "step": 7000,
+          "eval_nll": 2.574251,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.498923,
+          "tokens": null
+        },
+        {
+          "step": 8102,
+          "eval_nll": 2.49591,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.7124762655105689,
+        "suite/math": 0.9323773711690638,
+        "suite/qa": 1.3157166565872667,
+        "suite/overall_macro_bpb": 1.1859465425653888,
+        "suite/suite_macro_bpb": 0.9868567644222997
+      }
+    },
+    "p15-271m-1pass-1c3s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 19604,
+      "final_eval_nll": 2.285369,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.647315,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.532137,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.4832,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.453647,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.434254,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.419836,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.409083,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.393609,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.329235,
+          "tokens": null
+        },
+        {
+          "step": 19604,
+          "eval_nll": 2.285369,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.5822963985428821,
+        "suite/math": 0.8127077094441189,
+        "suite/qa": 1.1386814501689786,
+        "suite/overall_macro_bpb": 1.0207628064444845,
+        "suite/suite_macro_bpb": 0.8445618527186598
+      }
+    },
+    "p15-271m-1pass-ihc4s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 19604,
+      "final_eval_nll": 2.299046,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.674558,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.555369,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.505144,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.474639,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.454766,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.439599,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.428567,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.412503,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.345427,
+          "tokens": null
+        },
+        {
+          "step": 19604,
+          "eval_nll": 2.299046,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.5911985592982748,
+        "suite/math": 0.8270648178929481,
+        "suite/qa": 1.161597294288647,
+        "suite/overall_macro_bpb": 1.040686254842895,
+        "suite/suite_macro_bpb": 0.8599535571599567
+      }
+    },
+    "p15-60m-1pass-1c3s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 5202,
+      "final_eval_nll": 2.750316,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 3.104779,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 2.958806,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.899932,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.867637,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.76475,
+          "tokens": null
+        },
+        {
+          "step": 5202,
+          "eval_nll": 2.750316,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.874922301330828,
+        "suite/math": 1.072666506016327,
+        "suite/qa": 1.514795919331115,
+        "suite/overall_macro_bpb": 1.3748646841457117,
+        "suite/suite_macro_bpb": 1.15412824222609
+      }
+    },
+    "p15-60m-1pass-ihc4s-u50-s0": {
+      "cluster": "SH",
+      "last_step": 5202,
+      "final_eval_nll": 2.783914,
+      "eval_curve": [
+        {
+          "step": 1000,
+          "eval_nll": 3.159436,
+          "tokens": null
+        },
+        {
+          "step": 2000,
+          "eval_nll": 3.006271,
+          "tokens": null
+        },
+        {
+          "step": 3000,
+          "eval_nll": 2.943046,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.906821,
+          "tokens": null
+        },
+        {
+          "step": 5000,
+          "eval_nll": 2.799318,
+          "tokens": null
+        },
+        {
+          "step": 5202,
+          "eval_nll": 2.783914,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.904805632398023,
+        "suite/math": 1.099730744885703,
+        "suite/qa": 1.5519054190072825,
+        "suite/overall_macro_bpb": 1.4100694679574937,
+        "suite/suite_macro_bpb": 1.1854805987636696
+      }
+    },
+    "p15-moe-1b-a135m-2tr6r-s0": {
+      "cluster": "SH",
+      "last_step": 3650,
+      "final_eval_nll": 2.620961,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.620961,
+          "tokens": null
+        }
+      ],
+      "task_bpb": null
+    },
+    "p15-moe-1b-a135m-attnres-s0": {
+      "cluster": "SH",
+      "last_step": 25750,
+      "final_eval_nll": 2.22032,
+      "eval_curve": [
+        {
+          "step": 2000,
+          "eval_nll": 2.632754,
+          "tokens": null
+        },
+        {
+          "step": 4000,
+          "eval_nll": 2.511457,
+          "tokens": null
+        },
+        {
+          "step": 6000,
+          "eval_nll": 2.458583,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.427998,
+          "tokens": null
+        },
+        {
+          "step": 10000,
+          "eval_nll": 2.408349,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.394395,
+          "tokens": null
+        },
+        {
+          "step": 14000,
+          "eval_nll": 2.383433,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.374811,
+          "tokens": null
+        },
+        {
+          "step": 18000,
+          "eval_nll": 2.367465,
+          "tokens": null
+        },
+        {
+          "step": 20000,
+          "eval_nll": 2.361725,
+          "tokens": null
+        },
+        {
+          "step": 22000,
+          "eval_nll": 2.324438,
+          "tokens": null
+        },
+        {
+          "step": 24000,
+          "eval_nll": 2.264152,
+          "tokens": null
+        },
+        {
+          "step": 25750,
+          "eval_nll": 2.22032,
+          "tokens": null
+        }
+      ],
+      "task_bpb": {
+        "suite/code": 0.5267617773868017,
+        "suite/math": 0.7677798226894277,
+        "suite/qa": 1.100545755095744,
+        "suite/overall_macro_bpb": 0.9791580752488256,
+        "suite/suite_macro_bpb": 0.7983624517239911
+      }
+    },
+    "p14-778m-1pass-2track-5role-u50-s0": {
+      "cluster": "GY",
+      "last_step": 62025,
+      "final_eval_nll": 2.078506,
+      "eval_curve": [
+        {
+          "step": 4000,
+          "eval_nll": 2.436919,
+          "tokens": null
+        },
+        {
+          "step": 8000,
+          "eval_nll": 2.319891,
+          "tokens": null
+        },
+        {
+          "step": 12000,
+          "eval_nll": 2.266689,
+          "tokens": null
+        },
+        {
+          "step": 16000,
+          "eval_nll": 2.235034,
+          "tokens": null
+        },
+        {
+          "step": 20000,
+          "eval_nll": 2.212548,
+          "tokens": null
+        },
+        {
+          "step": 24000,
+          "eval_nll": 2.196229,
+          "tokens": null
+        },
+        {
+          "step": 28000,
+          "eval_nll": 2.183657,
+          "tokens": null
+        },
+        {
+          "step": 32000,
+          "eval_nll": 2.173957,
+          "tokens": null
+        },
+        {
+          "step": 36000,
+          "eval_nll": 2.165467,
+          "tokens": null
+        },
+        {
+          "step": 40000,
+          "eval_nll": 2.158124,
+          "tokens": null
+        },
+        {
+          "step": 44000,
+          "eval_nll": 2.152017,
+          "tokens": null
+        },
+        {
+          "step": 48000,
+          "eval_nll": 2.14687,
+          "tokens": null
+        },
+        {
+          "step": 52000,
+          "eval_nll": 2.142073,
+          "tokens": null
+        },
+        {
+          "step": 56000,
+          "eval_nll": 2.111799,
+          "tokens": null
+        },
+        {
+          "step": 60000,
+          "eval_nll": 2.078506,
+          "tokens": null
+        }
+      ],
+      "task_bpb": null
+    }
+  }
+}

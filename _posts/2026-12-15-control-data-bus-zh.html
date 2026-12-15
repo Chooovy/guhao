@@ -1,0 +1,809 @@
+---
+layout: post
+title: "Harvard Residuals: Separating Control and Data Buses in Transformers"
+date: 2026-12-15 12:00:00 +0800
+description: "标准 Transformer 像一台冯·诺依曼计算机，把控制与数据挤在同一条残差总线上。本文提出哈佛残差架构（Harvard Residuals），物理分离 Control Bus 与 Data Bus，以零额外模型 FLOPs 实现跨尺度 Efficiency Gain 与 O(1) 深度总线。"
+tags: [architecture, harvard-residuals, scaling-law, moe, latent-feedback]
+math: true
+---
+
+<p class="callout"><strong>核心观点：</strong>在计算机体系结构里，冯·诺依曼瓶颈源于控制与数据共用一条总线，而<strong>哈佛架构（Harvard Architecture）</strong>将控制总线与数据总线物理分离。现代 Transformer 的核心子层（Attention、SwiGLU、Gated Attn、MoE）在数学上全是“控制 × 数据”双端口外设——把残差流升级为物理分离的 <strong>Control Bus（$B_C$）</strong> 与 <strong>Data Bus（$B_D$）</strong>，仅增 <code>+0.03%</code> 参数、<code>0%</code> 额外模型 FLOPs，即可在 <code>60M → 778M</code> 等 TPP 跨尺度上稳定大胜 <code>AttnRes</code>，并自然导出 $O(1)$ CPU 式深度架构 <code>1 Control + K Storage</code>。</p>
+
+<hr>
+
+<h2>一、残差流里的冯·诺依曼瓶颈：现代 Transformer 的外设都是双端口的</h2>
+
+<p>如果把 Transformer 看作一台计算机，它的骨架非常朴素：<strong>一条贯穿全深度的残差流（Residual Stream）充当中央总线，上面交替挂载着 Attention 和 FFN 两类读写外设。</strong>过去几年，架构创新的绝大部分精力都在升级外设——把 FFN 扩容成超稀疏 MoE，把 Attention 的 KV Cache 压缩成 MLA 或拉长到百万上下文——却很少停下来追问：真正的瓶颈，会不会藏在连接它们的残差总线上？</p>
+
+<p>标准 Transformer 沿用最简单的恒等加法 $h_{\ell+1} = h_\ell + F_\ell(h_\ell)$，本质上是一种<strong>“冯·诺依曼式单总线”</strong>：同一条向量既要记住“当前词是什么”，又要不断被改写成“下一个词可能是什么”，浅层词法信息随着深度一路被覆写稀释。Hyper-Connections（HC / mHC / iHC）<sup class="cite"><a href="#ref-hc">[1]</a>,<a href="#ref-mhc">[2]</a></sup> 与 Attention Residuals（AttnRes）<sup class="cite"><a href="#ref-attnres">[3]</a></sup> 敏锐地看到了单流加法的局限，把残差升级成了多流混合或跨层深度注意力。</p>
+
+<p>但它们在子层接口处依然保留了一个隐含假设——<strong>每一层是一个单输入函数 $y = F(x)$</strong>，所以只要把输入 $x$ 混合得更丰富就行。然而退后一步看现代 Transformer 核心外设的数学形式，它们根本不是单输入算子，而是标准的<strong>“控制 × 数据”双端口算子</strong>：</p>
+
+$$
+\mathrm{Attention}(x) = \underbrace{\operatorname{softmax}\!\left(\frac{Q(x)\,K(x)^\top}{\sqrt{d_h}}\right)}_{\color{#5B43D6}{\text{Control：计算权重}}} \cdot \underbrace{V(x)}_{\color{#2454C6}{\text{Data：提供内容}}}
+$$
+
+$$
+\mathrm{SwiGLU / MoE}(x) = \underbrace{\operatorname{Router}(x) \cdot \operatorname{SiLU}\!\big(W_{\mathrm{gate}}\, x\big)}_{\color{#5B43D6}{\text{Control：选专家 / 开开关}}} \odot \underbrace{\big(W_{\mathrm{up}}\, x\big)}_{\color{#2454C6}{\text{Data：提供内容}}}
+$$
+
+<p>这说明 Transformer 内部天然存在两条职责互斥的总线，就像计算机从冯·诺依曼迈向<strong>哈佛架构（Harvard Architecture）</strong>一样需要物理分离：</p>
+
+<ul>
+  <li><strong>Control Bus（控制总线，$B_C$）</strong>：服务于 <code>Q, K, G, W_gate, W_router</code> 等进入非线性函数（$\operatorname{softmax}$、$\operatorname{SiLU}$、$\sigma$）算权重和开关的投影（其中 <code>G</code> 为 Gated Attention<sup class="cite"><a href="#ref-gated-attn">[4]</a></sup> 的输出门），并最终对接 <code>LM Head</code>。它决定“去哪找、谁重要、开哪扇门”，天然依赖深层的上下文与预测信息。</li>
+  <li><strong>Data Bus（数据总线，$B_D$）</strong>：服务于 <code>V, W_up</code> 等线性搬运内容的投影。它承载“当前 token $t$ 自己是什么”的信息——既需要中层语境，又强依赖静态词嵌入 $h_0$，一旦混入深层的下一词预测态，搬运出的内容就会失真。</li>
+</ul>
+
+<figure class="wide">
+  <img src="{{ '/assets/img/blog/control-data-bus/fig0_harvard_residuals.svg' | relative_url }}" alt="Harvard Residuals: Standard Von Neumann Residual Bus vs Decoupled Control & Data Buses">
+  <figcaption><strong>图 1：从冯·诺依曼单总线到 Harvard Residuals。</strong>左：标准残差总线中，Control 端口与 Data 端口被迫从同一条残差主干读取混合状态 $x$，并写回直面 <code>LM Head</code> 的同一条通路；右：Harvard Residuals 将残差流物理拆为 <strong>Data Bus（$B_D$，钴蓝：纯数据内容、锚定 $h_0$、与 <code>LM Head</code> 隔离）</strong> 与 <strong>Control Bus（$B_C$，靛紫：控制与预测、唯一对接 <code>LM Head</code>）</strong>，各子层独立读取对应总线并按通道门控 $w_D, w_C$ 写回。</figcaption>
+</figure>
+
+<p>为了验证 Transformer 内部是不是真的在“暗中”需要这两条总线，我们在标准的 12 层 <code>134M</code> 模型上做了一个很直接的探针实验：<strong>彻底放开单输入 $y = F(x)$ 的限制，让每个投影（Attention 的 <code>Q, K, V</code>，SwiGLU 的 <code>W_gate, W_up</code>）都通过 Attention Residuals 自由选择并混合历史各层的隐状态 $\{h_0, h_1, \dots, h_{\text{cur}}\}$。</strong>所有读取器从完全对称的零初始化起步，不加任何人为偏置，只靠语言模型损失自己学，看看它们最终各自会去读哪里（图 2）。</p>
+
+<p>结果非常清晰地裂成了两派：</p>
+
+<ul>
+  <li><strong>在 SwiGLU FFN 中（图 2 右）</strong>：<code>W_gate</code> 在浅中层把 <code>78%–98.5%</code> 的权重稳稳锁在最深的当前隐状态 $h_{\text{cur}}$ 上（投向 $h_0$ 仅 <code>1%–6%</code>）；而 <code>W_up</code> 却自发把 <code>65%–86%</code> 的权重直接指回了最底层的词嵌入 $h_0$（如果固定 <code>W_gate</code> 读 $h_{\text{cur}}$、只放开 <code>W_up</code>，它在连续 11 层里更是把 <code>58%–94%</code> 的权重直指 $h_0$）。</li>
+  <li><strong>在 Attention 中（图 2 左）</strong>：我们进一步在 2,048 个验证集 token 上，用对正交旋转不变的 <strong>Linear CKA</strong> 衡量每层 <code>Q, K, V</code> 投影输出与 $h_0$ 的相关性。哪怕在标准单流 Transformer 里（三者吃的是同一个 $x$），<code>V</code> 也在拼命从共享残差中抢救 $h_0$，只是到了深层 L8–L11 被单流覆写压到了 <code>0.58</code>；一旦放开跨层读取，<strong><code>V</code> 立刻呈现剧烈的 U 型反弹（<code>0.84 → 0.55 → 0.79</code>）——浅层词法拷贝、中层语境融合、深层再次锚定 $h_0$；而 <code>Q</code> 一路单调跌落到 <code>0.31</code></strong>。</li>
+</ul>
+
+<figure class="wide">
+  <img src="{{ '/assets/img/blog/control-data-bus/fig1_cka_probe.png' | relative_url }}" alt="Standard autoregressive probe: Attention Linear CKA and SwiGLU FFN W_gate vs W_up h0 weights">
+  <figcaption><strong>图 2：放开 $y=F(x)$ 限制后，标准自回归模型自发分化出控制与数据两条线路（134M, 12 层）。</strong>左（Attention）：放开跨层混合后，<code>V</code> 与词嵌入 $h_0$ 的 Linear CKA 在深层 L8–L11 反弹至 <code>0.79</code>（单流仅 <code>0.58</code>），而 <code>Q</code> 单调跌至 <code>0.31</code>。右（SwiGLU FFN）：从完全对称的零初始化出发，<code>W_up</code> 自发将绝大部分权重指回 $h_0$（单放开 <code>W_up</code> 时连续 11 层高达 <code>58%–94%</code>），而 <code>W_gate</code> 则紧盯深层当前态 $h_{\text{cur}}$。</figcaption>
+</figure>
+
+<hr>
+
+<h2>二、如何物理分离两条总线？</h2>
+
+<p>确认了控制与数据的内在张力之后，下一个自然的问题是：<strong>架构上有哪些方式可以把它们分开？</strong>我们对比了四条路线：</p>
+
+<ol>
+  <li><strong>静态直通旁路</strong>（如 STEM<sup class="cite"><a href="#ref-stem">[5]</a></sup> 给 <code>W_up</code> 查词表、ResFormer<sup class="cite"><a href="#ref-resformer">[6]</a></sup> 给 <code>V</code> 加 $V_0$ 残差）：只救回了最底层的词嵌入 $h_0$，中层的上下文状态与深层预测依然挤在同一条残差里打架。</li>
+  <li><strong>单向量切分 channel / group</strong>：不扩残差流，直接把单条向量 $h_\ell \in \mathbb{R}^d$ 沿 channel/group 切成 $[h_D \mid h_C]$（例如前 512 维给 Data，后 256 维给 Control 与 <code>LM Head</code>）。我们在 <code>134M</code> 上专门跑了这个负对照，相对单轨 AttnRes 基线（NLL <code>2.4356</code>、下游 BPB <code>1.1306</code>），验证集 NLL 暴跌至 <code>2.5011</code>（恶化 <code>+0.0655</code>）、下游 BPB 崩到 <code>1.1752</code>（退化 <code>+0.0446</code>）——不扩总带宽而直接对单条向量做 channel 切片会严重扼杀表征秩，说明<strong>先扩容残差流，是分离两条总线的物理前提</strong>。</li>
+  <li><strong>序列维复制 Token</strong>（如 SPS / Pause Token<sup class="cite"><a href="#ref-sps">[7]</a></sup>）：把一个 token 拆成 $[S_t, P_t]$ 两个位置，但训练/推理 FLOPs 和 KV Cache 统统翻倍，工程代价过高。</li>
+  <li><strong>哈佛残差总线（Harvard Residuals）</strong>：直接把残差流拆成 <strong>Data Bus（$B_D$）</strong> 与 <strong>Control Bus（$B_C$）</strong> 两条物理轨道——零额外模型 FLOPs、零额外 KV Cache，既可落在 $O(L)$ 块缓存载体（<code>Harvard AttnRes</code>），也可落在 $O(1)$ 固定槽位载体（<code>Harvard HC</code>，见第五节）。</li>
+</ol>
+
+<h3>2.1 关键反转：只拆读端或只扩展写入端，下游任务都没变好</h3>
+
+<p>沿着第四条路线，最直觉的尝试是在单轨 Block AttnRes 的<strong>读入端</strong>把 <code>Q, K, V, W_gate, W_up</code> 拆成 5 个独立的跨层读取器。然而实测结果却很反直觉：在标准的 <code>134M</code> 自回归语言模型上，不论只拆 <code>QK | V</code>（即 RD-AttnRes<sup class="cite"><a href="#ref-rd-attnres">[8]</a></sup>：<code>1.1331 BPB</code>）还是全拆 5 个角色（<code>1.1336 BPB</code>），虽然验证 NLL 略有下降，<strong>下游 109 项任务 BPB 相对单轨 AttnRes 基线（<code>1.1306</code>）竟然毫无提升，甚至略微退化</strong>。反过来，如果只在<strong>写回端</strong>扩成两条轨（纯双流 <code>HC+AttnRes</code>）但不拆读端角色，BPB 同样卡在 <code>1.1323</code> 原地踏步。</p>
+
+<p>把数据流画一遍，原因其实非常直观——只动一端，两条路在另一端依然会重新混在一起：</p>
+
+<ul>
+  <li><strong>只拆读端、不拆写端（1 条轨 + 5 个读取器）</strong>：每一层的输出仍旧全部加回<strong>同一条直面 <code>LM Head</code> 的残差流</strong>。为了让顶层准确预测下一个词 $x_{t+1}$，反向传播的语言模型梯度会越往深层越强地把这条流改写成面向词表的“下一词预测特征”，从而覆写掉“当前词 $x_t$ 自己是什么”的内容信息。因为这两类信号从写入那一刻就不可逆地加在同一条向量里，读端即便为 <code>Q, K, W_gate</code> 和 <code>V, W_up</code> 配了独立的跨层读取器，<code>V</code> 和 <code>W_up</code> 也只能在“选哪一层”之间做妥协——退回浅层读干净词义就会丢掉上下文，去读深层语境就不得不吞下混在里面的下一词预测特征，<strong>永远读不到一条“既有深层语境、又没被下一词预测改写”的数据流</strong>。</li>
+  <li><strong>只扩写端、不拆读端（2 条轨 + 共用 1 个读取器）</strong>：写回时好不容易分出了两条并行轨，但下一层 Attention 或 FFN 进门时，<code>Q, K, V</code>（以及 <code>W_gate, W_up</code>）依然被迫共用<strong>同一份混合后的输入向量 $x$</strong>。两条轨在进门前又被重新合并成了一条线，控制端口与数据端口根本无法各取所需。</li>
+</ul>
+
+<p>只有将<strong>读端 5 角色解耦</strong>与<strong>写端双轨</strong>端到端配对，两条总线才能从写到读真正贯通。在 <strong>Harvard AttnRes</strong> 中，每个子层在产出更新量 $u$ 后，仅通过两个 $d$ 维可学习通道向量 $w_D, w_C \in \mathbb{R}^d$ 将更新分流写回两条并行总线（参数仅多 <code>+0.03%</code>，模型 FLOPs 增加 <code>0%</code>）：</p>
+
+$$
+B_D \leftarrow B_D + \color{#2454C6}{w_D} \odot u, \qquad B_C \leftarrow B_C + \color{#5B43D6}{w_C} \odot u
+$$
+
+<p>尽管 $w_D, w_C$ 起步时完全对称，训练收敛后模型自发学出了高度清晰的分工：<strong>Attention 偏向往控制轨 $B_C$ 写（写入范数平均是 $B_D$ 的 <code>1.69×</code>），而 MLP 在 L0–L10 全程偏向往数据轨 $B_D$ 写入内容增量，直到最后一层 L11 才骤然翻转 <code>3.41×</code> 冲入 $B_C$ 服务最终预测。</strong>下表的 <code>2 × 2</code> 因子对照干净地证实了这种强超加性协同：</p>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>架构方案</th>
+        <th>写端残差轨</th>
+        <th>读端端口解耦</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">Code</th>
+        <th class="num">Math</th>
+        <th class="num">QA</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>单向量通道切片 <em>(负对照)</em></td>
+        <td>单轨（512D | 256C 切片）</td>
+        <td>按通道硬分离</td>
+        <td class="num bad">2.5011</td>
+        <td class="num bad">1.1752</td>
+        <td class="num">0.7061</td>
+        <td class="num">0.9310</td>
+        <td class="num">1.3095</td>
+      </tr>
+      <tr>
+        <td>标准 Block AttnRes <em>(基线)</em></td>
+        <td>单轨</td>
+        <td>所有投影共享同一输入</td>
+        <td class="num">2.4356</td>
+        <td class="num">1.1306</td>
+        <td class="num">0.6739</td>
+        <td class="num">0.8983</td>
+        <td class="num">1.2548</td>
+      </tr>
+      <tr>
+        <td><code>RD-AttnRes</code><sup class="cite"><a href="#ref-rd-attnres">[8]</a></sup></td>
+        <td>单轨</td>
+        <td>仅拆 Attention <code>QK | V</code></td>
+        <td class="num">2.4304</td>
+        <td class="num">1.1331</td>
+        <td class="num">0.6688</td>
+        <td class="num">0.8937</td>
+        <td class="num">1.2596</td>
+      </tr>
+      <tr>
+        <td>仅拆读端（5 角色）</td>
+        <td>单轨</td>
+        <td><code>Q, K, V, W_gate, W_up</code> 独立读取</td>
+        <td class="num">2.4259</td>
+        <td class="num">1.1336</td>
+        <td class="num">0.6708</td>
+        <td class="num">0.8919</td>
+        <td class="num">1.2593</td>
+      </tr>
+      <tr>
+        <td>仅扩写端（双轨 <code>HC+AttnRes</code>）</td>
+        <td>双轨 $B_D, B_C$</td>
+        <td>所有投影共享同一输入</td>
+        <td class="num">2.4295</td>
+        <td class="num">1.1323</td>
+        <td class="num">0.6738</td>
+        <td class="num">0.8934</td>
+        <td class="num">1.2574</td>
+      </tr>
+      <tr class="hl">
+        <td><strong>Harvard AttnRes（自由学）</strong></td>
+        <td><strong>双轨 $B_D, B_C$</strong></td>
+        <td><strong>5 角色独立读取</strong></td>
+        <td class="num good">2.4168</td>
+        <td class="num good">1.1226</td>
+        <td class="num good">0.6610</td>
+        <td class="num good">0.8834</td>
+        <td class="num">1.2485</td>
+      </tr>
+      <tr class="hl">
+        <td><strong>Harvard AttnRes（隔离 $B_D$）</strong></td>
+        <td><strong>双轨（<code>LM Head</code> 仅读 $B_C$）</strong></td>
+        <td><strong>5 角色独立读取</strong></td>
+        <td class="num">2.4229</td>
+        <td class="num good">1.1220</td>
+        <td class="num">0.6640</td>
+        <td class="num">0.8882</td>
+        <td class="num good">1.2466</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 1：标准自回归预训练下的读写端 <code>2 × 2</code> 因子对照（<code>134M</code> 参数，12 层，<code>d = 768</code>，<code>13.8B</code> tokens；所有方案实际参数量均为 <code>134.13M–134.20M</code>，差异 <code>&lt;0.05%</code>，模型 FLOPs 完全一致）。<code>Macro BPB</code> 为 109 项下游基准的平均 Bits-per-Byte（越低越好）。</p>
+</div>
+
+<p>结论一目了然：只拆读端（<code>1.1336</code>）和只扩写端双轨（<code>1.1323</code>）都无法撬动下游 BPB；一旦配对为 <strong>Harvard AttnRes</strong>，立刻相对纯双轨（仅扩写端）狂降 <strong><code>-0.0127 NLL / -0.0097 BPB</code></strong>，相对标准 Block AttnRes 狂降 <strong><code>-0.0188 NLL / -0.0080~0.0086 BPB</code></strong>。同时这里也露出了一个很有意思的边界：在标准自回归场景（残差中只有当前 token 信息）下，给足两条轨后自由学（<code>1.1226</code>）就能自发分化，已经追平显式禁止 <code>LM Head</code> 读取 $B_D$ 的硬隔离版（<code>1.1220</code>）且 NLL 更低——下一节我们先看这个最干净的零额外 FLOPs 版本在跨尺度上有多稳，第四节再看引入跨步隐状态反馈后为什么硬隔离会突然变成生死线。</p>
+
+<hr>
+
+<h2>三、跨尺度验证：<code>60M → 778M</code> Scaling Law</h2>
+
+<p>单尺度的涨点很容易让人担心“是不是小模型过训才有效”，或是“靠堆额外算力换来的”。为此，我们在标准自回归预训练设定下，按固定数据配比（$\text{TPP} = 50$，即每个非词表参数配 50 个单 epoch 无重复训练 token），将模型规模从 <strong><code>60M → 134M → 271M → 778M</code></strong> 放大近 13 倍、全线拉齐超参，正面检验 <strong><code>Std Transformer</code> → <code>Block AttnRes</code> → <code>Harvard AttnRes</code></strong> 在同等计算预算下的真实收益。</p>
+
+<figure class="wide">
+  <img src="{{ '/assets/img/blog/control-data-bus/fig2_scaling_loss.png' | relative_url }}" alt="Iso-TPP=50 Scaling Curve from 60M to 778M and validation loss curves">
+  <figcaption><strong>图 3：等配比（$\text{TPP}=50$）跨尺度 Scaling Law 与验证集 Loss 曲线。</strong>左：从 <code>60M (1.36B tok)</code> 到 <code>271M (10.3B tok)</code>，<code>Harvard AttnRes</code> 在零额外模型 FLOPs 下全尺度稳居最下方。右：<code>271M</code> 与 <code>778M</code> 验证集 Loss 轨迹（完整终版图将在 <code>778M</code> 三条曲线全部跑完后更新）。</figcaption>
+</figure>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>模型规模 (训练量)</th>
+        <th>架构方案</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">ΔNLL <em>(vs Trans / AttnRes)</em></th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">Code</th>
+        <th class="num">Math</th>
+        <th class="num">QA</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>60M</code> (<code>1.36B</code>)</td>
+        <td>Std Transformer</td>
+        <td class="num">2.8115</td>
+        <td class="num">—</td>
+        <td class="num">1.4222</td>
+        <td class="num">0.9278</td>
+        <td class="num">1.1063</td>
+        <td class="num">1.5621</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">2.7877</td>
+        <td class="num">-0.0238 / —</td>
+        <td class="num">1.4001</td>
+        <td class="num">0.9080</td>
+        <td class="num">1.0903</td>
+        <td class="num">1.5389</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard AttnRes</strong></td>
+        <td class="num good">2.7587</td>
+        <td class="num good">-0.0528 / -0.0290</td>
+        <td class="num good">1.3833</td>
+        <td class="num good">0.8801</td>
+        <td class="num good">1.0728</td>
+        <td class="num good">1.5247</td>
+      </tr>
+      <tr>
+        <td><code>134M</code> (<code>4.25B</code>)</td>
+        <td>Std Transformer</td>
+        <td class="num">2.5285</td>
+        <td class="num">—</td>
+        <td class="num">1.2182</td>
+        <td class="num">0.7360</td>
+        <td class="num">0.9468</td>
+        <td class="num">1.3515</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">2.4923</td>
+        <td class="num">-0.0362 / —</td>
+        <td class="num">1.1723</td>
+        <td class="num">0.7186</td>
+        <td class="num">0.9253</td>
+        <td class="num">1.2970</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard AttnRes</strong></td>
+        <td class="num good">2.4763</td>
+        <td class="num good">-0.0522 / -0.0160</td>
+        <td class="num good">1.1692</td>
+        <td class="num good">0.6986</td>
+        <td class="num good">0.9149</td>
+        <td class="num">1.2984</td>
+      </tr>
+      <tr>
+        <td><code>271M</code> (<code>10.3B</code>)</td>
+        <td>Std Transformer</td>
+        <td class="num">2.3283</td>
+        <td class="num">—</td>
+        <td class="num">1.0595</td>
+        <td class="num">0.6105</td>
+        <td class="num">0.8442</td>
+        <td class="num">1.1805</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">2.2958</td>
+        <td class="num">-0.0325 / —</td>
+        <td class="num">1.0324</td>
+        <td class="num">0.5902</td>
+        <td class="num">0.8245</td>
+        <td class="num">1.1512</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard AttnRes</strong></td>
+        <td class="num good">2.2826</td>
+        <td class="num good">-0.0457 / -0.0132</td>
+        <td class="num good">1.0218</td>
+        <td class="num good">0.5847</td>
+        <td class="num good">0.8131</td>
+        <td class="num good">1.1395</td>
+      </tr>
+      <tr>
+        <td><code>778M</code> (<code>34.0B</code>)</td>
+        <td>Std Transformer</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">2.0581</td>
+        <td class="num">—</td>
+        <td class="num">0.8572</td>
+        <td class="num">0.4580</td>
+        <td class="num">0.6782</td>
+        <td class="num">0.9637</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard AttnRes</strong></td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 2：等数据配比（$\text{TPP}=50$）跨尺度预训练结果。<code>778M</code> 三组实验正在完成最后阶段，终版数值与下游评测将随后补全。</p>
+</div>
+
+<p>这组跨尺度实验给出了三个非常扎实的工程信号：</p>
+
+<ul>
+  <li><strong>全尺度稳定领先，且在 <code>778M</code> 零衰减</strong>：从 <code>60M</code> 到 <code>271M</code>，<code>Harvard AttnRes</code> 相对标准 Transformer 稳定降低 <strong><code>0.046–0.053 NLL</code></strong>，在强基线 <code>Block AttnRes</code> 之上又额外拉开 <strong><code>0.013–0.029 NLL</code></strong>。正在收尾的 <code>778M</code>（<code>34.0B tokens</code>）同样保持了这一趋势——截至退火前的同 step 48k 节点，<code>Harvard AttnRes</code> 领先 <code>Block AttnRes</code> <code>-0.0148 NLL</code>，折合在强基线之上再省约 <strong><code>&gt;1.25×</code></strong> 等损失训练算力。</li>
+  <li><strong>下游能力随规模进一步放大</strong>：在 <code>271M</code> 上，<code>Harvard AttnRes</code> 相对 <code>Block AttnRes</code> 的下游 109 项任务 Macro BPB 优势（<code>-0.0106</code>）比 <code>134M</code>（<code>-0.0031</code>）扩大了 3 倍以上，Code、Math、QA 三类任务同步拉开差距。</li>
+  <li><strong>真正的零 FLOPs 效率增益（Efficiency Gain）</strong>：以 <code>778M</code> 为例，<code>Harvard AttnRes</code> 与 <code>Block AttnRes</code> 的模型 FLOPs 完全一致（同为 <code>4.825 GFLOPs/tok</code>），参数仅多 <strong><code>+0.03%</code></strong>（<code>778.20M</code> vs <code>777.94M</code>），推理阶段 KV Cache 零增加——这意味着它不是靠算力换效果，而是纯粹靠理顺残差总线拓扑换来的白捡红利。</li>
+</ul>
+
+<hr>
+
+<h2>四、Latent Feedback中的Residual：为什么必须显式隔离 Data Bus</h2>
+
+<p>在前面两节的标准自回归预训练里，residual中流动的全是当前 token $x_t$ 自己的信息；只要写端拆出两条总线、读端分开角色，模型自由学习就能自发分化（表 1 中自由学 <code>1.1226</code> 已经追平隔离 <code>LM Head</code> 的 <code>1.1220</code>）。</p>
+
+<p>但如果再进一步——引入 <strong>Latent Feedback</strong><sup class="cite"><a href="#ref-lf">[9]</a></sup>，把上一步 $t-1$ 计算完的隐状态直接传给当前步 $t$ 参与计算——残差流里就同时涌入了“上一步的隐状态（$t-1$）”与“当前词本身（$x_t$）”两种异质信号。此时混线冲突会被瞬间放大，<strong>放任自由学习会直接失灵，必须显式限制哪些端口能读 $t-1$</strong>。</p>
+
+<p>我们在 <code>134M</code> 规模、严格对齐参数量的前提下，从单轨基线逐步拆出“谁能读 $t-1$”以及“跨步该传哪条轨”（表 3）：</p>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>实验设置</th>
+        <th>允许读取 $t-1$ 的端口</th>
+        <th>残差轨与跨步传递内容</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">Code</th>
+        <th class="num">Math</th>
+        <th class="num">QA</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Latent Feedback 基线<sup class="cite"><a href="#ref-lf">[9]</a></sup></td>
+        <td>全部投影共用输入</td>
+        <td>单轨（传上一步隐状态）</td>
+        <td class="num">2.4021</td>
+        <td class="num">1.1011</td>
+        <td class="num">0.6500</td>
+        <td class="num">0.8701</td>
+        <td class="num">1.2238</td>
+      </tr>
+      <tr>
+        <td>反向隔离 <em>(负对照)</em></td>
+        <td>仅 <code>V, W_up</code></td>
+        <td>单轨（传上一步隐状态）</td>
+        <td class="num">2.3924</td>
+        <td class="num">1.0942</td>
+        <td class="num">0.6428</td>
+        <td class="num">0.8693</td>
+        <td class="num">1.2156</td>
+      </tr>
+      <tr>
+        <td>5 角色自由读取 <em>(不加隔离)</em></td>
+        <td>全部 5 个投影均可读</td>
+        <td>单轨（传上一步隐状态）</td>
+        <td class="num">2.3910</td>
+        <td class="num">1.0933</td>
+        <td class="num">0.6413</td>
+        <td class="num">0.8672</td>
+        <td class="num">1.2147</td>
+      </tr>
+      <tr>
+        <td>仅 <code>Q, W_gate</code> 读 $t-1$</td>
+        <td>仅 <code>Q, W_gate</code></td>
+        <td>单轨（传上一步隐状态）</td>
+        <td class="num">2.3825</td>
+        <td class="num">1.0839</td>
+        <td class="num">0.6384</td>
+        <td class="num">0.8617</td>
+        <td class="num">1.2039</td>
+      </tr>
+      <tr>
+        <td>仅 Control 端口读 $t-1$</td>
+        <td>仅 <code>Q, K, W_gate</code></td>
+        <td>单轨（传上一步隐状态）</td>
+        <td class="num">2.3796</td>
+        <td class="num">1.0826</td>
+        <td class="num">0.6345</td>
+        <td class="num">0.8620</td>
+        <td class="num">1.2031</td>
+      </tr>
+      <tr>
+        <td>Harvard AttnRes（仅传 $B_C$）</td>
+        <td>仅 <code>Q, K, W_gate</code></td>
+        <td>双轨（仅传上一步控制轨 $B_C$）</td>
+        <td class="num">2.3767</td>
+        <td class="num">1.0799</td>
+        <td class="num">0.6332</td>
+        <td class="num">0.8583</td>
+        <td class="num">1.2008</td>
+      </tr>
+      <tr class="hl">
+        <td><strong>Harvard AttnRes（同传 $B_D$ 与 $B_C$）</strong></td>
+        <td><strong>仅 <code>Q, K, W_gate</code></strong></td>
+        <td><strong>双轨（同时传上一步 $B_D$ 与 $B_C$）</strong></td>
+        <td class="num good">2.3765</td>
+        <td class="num good">1.0790</td>
+        <td class="num good">0.6328</td>
+        <td class="num good">0.8552</td>
+        <td class="num good">1.2000</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 3：Latent Feedback 设定下的等参数量对照实验（<code>134M</code> 参数，<code>13.8B</code> tokens，推理均为标准单次前向；全部 7 组实际参数量均为 <code>134.72M–134.78M</code>，差异 <code>&lt;0.05%</code>）。表中未列入的 <code>V, W_up</code> 在隔离组中均严格只读当前步 $t$。</p>
+</div>
+
+<p>这组等参数量实验揭示了两个非常反直觉的结论：</p>
+
+<ul>
+  <li><strong>不能放任 Data 端口自由读取 $t-1$</strong>：让全部 5 个投影自由决定是否读 $t-1$（<code>1.0933</code>），比显式禁止 <code>V, W_up</code> 读 $t-1$（<code>1.0826</code>）整整落后 <strong><code>+0.0107 BPB</code></strong>，几乎退化回“只让 <code>V, W_up</code> 读 $t-1$”的负对照（<code>1.0942</code>）。原因很直接：一旦上一步 $t-1$ 的隐状态混进当前步的 <code>V</code> 与 <code>W_up</code>，就会被永久写进当前位置的 KV Cache；后续所有 token 再来 attend $x_t$ 时，看到的都会是混了 $x_{t-1}$ 的重影。</li>
+  <li><strong>上一步的数据轨 $B_D(t-1)$，比控制轨 $B_C(t-1)$ 更适合跨步传递</strong>：拆出双轨后，直觉上似乎该把面向预测的 $B_C(t-1)$ 传给下一步。但仔细一想：当模型走到第 $t$ 步时，<strong>输入的 $x_t$ 本身就已经是第 $t-1$ 步猜出来的答案</strong>！因此 $B_C(t-1)$ 中专用来猜 $x_t$ 的信息大部分已经过期；第 $t$ 步真正需要的，是留在 $B_D(t-1)$ 里、尚未被 <code>LM Head</code> 压缩掉的多步语境与隐式规划。将 $B_D(t-1)$ 一并开放给当前步的 Control 端口后，零额外参数即可再降至 <strong><code>1.0790 BPB</code></strong>，权重审计也证实当前步的 Control 端口主动将 <strong><code>28%–30%</code></strong> 的注意力直接投向了 $B_D(t-1)$。</li>
+</ul>
+
+<hr>
+
+<h2>五、从 $O(L)$ 到 $O(1)$：非对称固定槽位架构 <code>Harvard HC</code>（<code>1 Control + K Storage</code>）</h2>
+
+<p><code>Harvard AttnRes</code> 已经证明了控制与数据分离的收益，但跨层注意力有一个绕不开的工程代价：需要维护随层数线性增长的 $O(L)$ 历史块缓存。既然前面我们把残差流类比为计算机总线，自然会追问：<strong>能不能像 CPU 寄存器组一样，用固定数量、$O(1)$ 显存开销的并行残差流来实现同样的分离？</strong></p>
+
+<p>传统的多流 Hyper-Connections（HC / mHC / iHC）<sup class="cite"><a href="#ref-hc">[1]</a>,<a href="#ref-mhc">[2]</a></sup> 本质上就是 $O(1)$ 固定槽位的深度架构，但直接拿来用存在两个结构性短板：</p>
+
+<ol>
+  <li><strong>寻址与存储耦合（用全部存储流来算门控）</strong>：标准对称 $n$ 流 HC/iHC 在计算混合权重时，会把全部 $n$ 条流拼接起来一起投影（维度从 $n \cdot d$ 映射到 $n^2 + 2n$）——这既迫使每一条存储流都分出容量去保存路由特征，也让门控参数随流数平方级膨胀；同时，如果把流数按控制和数据对称平分，控制端会出现冗余，数据端反而存储槽不足。</li>
+  <li><strong>与跨步隐态反馈严重冲突</strong>：在 Latent Feedback<sup class="cite"><a href="#ref-lf">[9]</a></sup> 设定下，标准 4 流 <code>iHC</code> 表现甚至不如单流基线（Val NLL <code>2.4357</code>、Macro BPB <code>1.1381</code>）。原因在于它在顶层接 <code>LM Head</code> 与跨步传递前，直接对全部 4 条流取均值（<code>mean()</code>）压扁回单条向量，把好不容易分开存储的多流状态又糊成一团；同时稠密的流间混合矩阵会让 <code>LM Head</code> 梯度与上一步信号渗透进每一条流。</li>
+</ol>
+
+<p>把“控制与数据物理分离”直接翻译成 $O(1)$ 固定槽位结构，就得到了非对称的 <strong><code>Harvard HC</code>（<code>1 Control + K Storage</code>）</strong>：</p>
+
+<ul>
+  <li><strong>1 条紧凑 Control 流（$C$）专职寻址与预测</strong>：所有跨流读写的门控权重<strong>只由 $C$ 单独计算</strong>，绝不拼接 $K$ 条存储槽（门控参数随 $K$ 仅线性增长；在同样 4 条流配置下，比标准 4 流 <code>iHC</code> 参数更少、速度更快），且 $C$ 是唯一对接 <code>LM Head</code>（以及跨步反馈时唯一接收上一步信号）的通路。</li>
+  <li><strong>$K$ 条纯数据 Storage 槽（$S_0 \dots S_{K-1}$）专职存储</strong>：强制单向信息流——只允许 Control 从 Storage 单向读取（$S \to C$），物理禁止 Control 反向写入污染 Storage；同时在 Data 端口（<code>V, W_up</code>）加上纯加性的词嵌入锚定门 $\operatorname{norm}(x) + \sigma(g)\operatorname{norm}(h_0)$，在不破坏中层语境的前提下保留对 $h_0$ 的直连。</li>
+  <li><strong>非坍塌跨步传递（用于 Latent Feedback 场景）</strong>：抛弃顶层 <code>mean()</code>，用一个可学习加权向量直接从上一步全部 $K+1$ 条流 $[S_0 \dots S_{K-1}, C](t-1)$ 中提取信息，写入当前步的 $C(t)$。</li>
+</ul>
+
+<h3>5.1 标准自回归预训练：同等 4 条流、更少参数，正面击败 <code>iHC</code> 并追平 $O(L)$</h3>
+
+<p>先看最干净的标准自回归预训练（同样沿用第三节的 $\text{TPP}=50$ 配置）。将 <code>Harvard HC</code> 设为严格对齐标准 4 流 <code>iHC</code> 的 <strong><code>1C + 3S</code>（共 4 条流）</strong>——因为只用 1 条 Control 流算门控，它在 <code>134M</code> 规模下甚至比标准 4 流 <code>iHC</code> <strong>少了 33 万参数</strong>，却在 <code>60M → 271M</code> 全部三个尺度上全面碾压标准 4 流 <code>iHC</code>（下游 Macro BPB 分别狂降 <code>-0.0352 / -0.0163 / -0.0199</code>），甚至在 <code>60M</code> 与 <code>271M</code> 的下游评测上直接反超了 $O(L)$ 显存的 <code>Harvard AttnRes</code>（表 4）：</p>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>模型规模 (训练量)</th>
+        <th>架构方案（均对齐 4 条流）</th>
+        <th class="num">深度显存</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">ΔNLL <em>(vs iHC)</em></th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">ΔBPB <em>(vs iHC)</em></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>60M</code> (<code>1.36B</code>)</td>
+        <td>标准 4 流 <code>iHC</code></td>
+        <td class="num">$O(1)$</td>
+        <td class="num">2.7839</td>
+        <td class="num">—</td>
+        <td class="num">1.4101</td>
+        <td class="num">—</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard HC（<code>1C + 3S</code>，4 流）</strong></td>
+        <td class="num">$O(1)$</td>
+        <td class="num good">2.7503</td>
+        <td class="num good">-0.0336</td>
+        <td class="num good">1.3749</td>
+        <td class="num good">-0.0352</td>
+      </tr>
+      <tr class="ref">
+        <td></td>
+        <td>参照：Harvard AttnRes（表 2）</td>
+        <td class="num">$O(L)$</td>
+        <td class="num">2.7587</td>
+        <td class="num">-0.0252</td>
+        <td class="num">1.3833</td>
+        <td class="num">-0.0268</td>
+      </tr>
+      <tr>
+        <td><code>134M</code> (<code>4.25B</code>)</td>
+        <td>标准 4 流 <code>iHC</code>（<code>134.70M</code>）</td>
+        <td class="num">$O(1)$</td>
+        <td class="num">2.4959</td>
+        <td class="num">—</td>
+        <td class="num">1.1859</td>
+        <td class="num">—</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard HC（<code>1C + 3S</code>，<code>134.37M</code>）</strong></td>
+        <td class="num">$O(1)$</td>
+        <td class="num good">2.4763</td>
+        <td class="num good">-0.0196</td>
+        <td class="num good">1.1696</td>
+        <td class="num good">-0.0163</td>
+      </tr>
+      <tr class="ref">
+        <td></td>
+        <td>参照：Harvard AttnRes（<code>134.19M</code>，表 2）</td>
+        <td class="num">$O(L)$</td>
+        <td class="num">2.4763</td>
+        <td class="num">-0.0196</td>
+        <td class="num">1.1692</td>
+        <td class="num">-0.0167</td>
+      </tr>
+      <tr>
+        <td><code>271M</code> (<code>10.3B</code>)</td>
+        <td>标准 4 流 <code>iHC</code></td>
+        <td class="num">$O(1)$</td>
+        <td class="num">2.2990</td>
+        <td class="num">—</td>
+        <td class="num">1.0407</td>
+        <td class="num">—</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>Harvard HC（<code>1C + 3S</code>，4 流）</strong></td>
+        <td class="num">$O(1)$</td>
+        <td class="num good">2.2854</td>
+        <td class="num good">-0.0136</td>
+        <td class="num good">1.0208</td>
+        <td class="num good">-0.0199</td>
+      </tr>
+      <tr class="ref">
+        <td></td>
+        <td>参照：Harvard AttnRes（表 2）</td>
+        <td class="num">$O(L)$</td>
+        <td class="num">2.2826</td>
+        <td class="num">-0.0164</td>
+        <td class="num">1.0218</td>
+        <td class="num">-0.0189</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 4：标准自回归预训练（$\text{TPP}=50$）下 $O(1)$ 固定 4 流跨尺度对比。在 <code>134M</code> 上，<code>Harvard HC (1C+3S)</code> 参数量反而少于标准 4 流 <code>iHC</code>（<code>134.37M</code> vs <code>134.70M</code>）；从 <code>60M</code> 放大到 <code>271M</code>，在严格 $O(1)$ 显存下始终大幅击败标准 4 流 <code>iHC</code>，且下游 Macro BPB 全程追平或超过 $O(L)$ <code>Harvard AttnRes</code>。</p>
+</div>
+
+<h3>5.2 跨步隐态反馈（Latent Feedback）：从均值坍塌到追平 $O(L)$</h3>
+
+<p>回到第四节更具挑战性的 Latent Feedback 设定（<code>134M</code>，<code>13.8B</code> tokens），我们逐步排查并修复了标准多流 <code>iHC</code> 的每一处瓶颈（图 4 与表 5）：</p>
+
+<figure class="wide">
+  <img src="{{ '/assets/img/blog/control-data-bus/fig3_ablation_o1.png' | relative_url }}" alt="2x2 factorial synergy and O(L) vs O(1) Pareto frontier">
+  <figcaption><strong>图 4：读写配对的 <code>2 × 2</code> 超加性协同（左）与 $O(L)$ / $O(1)$ 帕累托对比（右，<code>134M, 13.8B tok</code>）。</strong>在仅用 4 条流的 $O(1)$ 固定显存下，<code>Harvard HC (1C+3S)</code>（<code>1.0933 BPB</code>）便已击败 $O(L)$ Latent Feedback 基线（<code>1.1011</code>）；扩容存储槽至 <code>1C+7S</code>（<code>1.0837</code>）后，在严格 $O(1)$ 显存下追平 $O(L)$ 读端隔离方案（<code>1.0839</code>）。</figcaption>
+</figure>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>架构方案（Latent Feedback, <code>134M</code>）</th>
+        <th class="num">显存</th>
+        <th class="num">流数</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">Code</th>
+        <th class="num">Math</th>
+        <th class="num">QA</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>标准 4 流 <code>iHC</code>（顶层均值坍塌）</td>
+        <td class="num">$O(1)$</td>
+        <td class="num">4</td>
+        <td class="num bad">2.4357</td>
+        <td class="num bad">1.1381</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td>标准 8 流 <code>iHC</code>（无均值坍塌）</td>
+        <td class="num">$O(1)$</td>
+        <td class="num">8</td>
+        <td class="num">2.3924</td>
+        <td class="num">1.1059</td>
+        <td class="num">0.6489</td>
+        <td class="num">0.8763</td>
+        <td class="num">1.2297</td>
+      </tr>
+      <tr>
+        <td>对称分组（控制与数据平分流数）</td>
+        <td class="num">$O(1)$</td>
+        <td class="num">8</td>
+        <td class="num">2.3856</td>
+        <td class="num">1.0985</td>
+        <td class="num">0.6383</td>
+        <td class="num">0.8705</td>
+        <td class="num">1.2244</td>
+      </tr>
+      <tr class="hl">
+        <td><strong>Harvard HC（<code>1C+3S</code>，对齐 4 流）</strong></td>
+        <td class="num">$O(1)$</td>
+        <td class="num"><strong>4</strong></td>
+        <td class="num good">2.3837</td>
+        <td class="num good">1.0933</td>
+        <td class="num good">0.6358</td>
+        <td class="num">0.8661</td>
+        <td class="num">1.2171</td>
+      </tr>
+      <tr class="hl">
+        <td><strong>Harvard HC（<code>1C+7S</code>，扩容存储）</strong></td>
+        <td class="num">$O(1)$</td>
+        <td class="num">8</td>
+        <td class="num good">2.3813</td>
+        <td class="num good">1.0837</td>
+        <td class="num">0.6392</td>
+        <td class="num">0.8669</td>
+        <td class="num good">1.2038</td>
+      </tr>
+      <tr class="ref">
+        <td>参照：$O(L)$ Latent Feedback 基线</td>
+        <td class="num">$O(L)$</td>
+        <td class="num">—</td>
+        <td class="num">2.4021</td>
+        <td class="num">1.1011</td>
+        <td class="num">0.6500</td>
+        <td class="num">0.8701</td>
+        <td class="num">1.2238</td>
+      </tr>
+      <tr class="ref">
+        <td>参照：$O(L)$ 仅 <code>Q, W_gate</code> 读 $t-1$</td>
+        <td class="num">$O(L)$</td>
+        <td class="num">—</td>
+        <td class="num">2.3825</td>
+        <td class="num">1.0839</td>
+        <td class="num">0.6384</td>
+        <td class="num">0.8617</td>
+        <td class="num">1.2039</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 5：Latent Feedback 设定下的 $O(1)$ 架构演进（<code>134M</code> 参数，<code>13.8B</code> tokens）。相比 8 流对称方案，仅用 4 条流的非对称 <code>Harvard HC (1C+3S)</code> 显存直降 <code>15.4 GiB</code>、训练提速 <code>1.3×</code>，同时 Macro BPB 还反超 <code>-0.0052</code>。</p>
+</div>
+
+<p>同样极具说服力的是内部权重审计：在<strong>对称分组、<code>1C+3S</code> 与 <code>1C+7S</code></strong> 三组完全独立训练的模型中，跨步传递向量<strong>连续三次自发做出了一模一样的选择</strong>——把绝大部分跨步权重投向了与 <code>LM Head</code> 隔离的 Storage 槽（例如 <code>1C+3S</code> 的四条流权重为 <code>[+0.402, +0.019, +0.008, -0.059]</code>，首条存储槽 <code>S0</code> 的权重幅度是控制流 <code>C</code> 的 <strong><code>6.8×</code></strong>，而 <code>C</code> 本身被压成了负值；<code>1C+7S</code> 中 <code>C</code> 同样被压至 <code>-0.077</code>）。与此同时，在 <code>1C+7S</code> 里，存储槽 <code>S4</code> 自发演化成了一条直通顶层的词嵌入高速公路——到最后一层 L11 时，它与 $h_0$ 的余弦相似度仍高达 <strong><code>0.769</code></strong>。这从另一个完全独立的 $O(1)$ 架构载体上，再次印证了第四节关于“被 <code>LM Head</code> 隔离的数据流才是跨步核心载体”的结论。</p>
+
+<hr>
+
+<h2>六、推广到 MoE</h2>
+
+<p>这套总线分离规律是否同样适用于稀疏的 <strong>Mixture-of-Experts（MoE）</strong> 架构？在 MoE 中，FFN 层多出了一个核心的非线性路由投影 <code>W_router</code>。按照第一节的统一划分——凡是进入非线性函数算权重和开关的投影归入控制端口，线性搬运内容的投影留在数据端口——在 MoE 中应将 <code>Q, K, W_router, W_gate</code> 归入 <strong>Control Bus</strong>，而 Attention 的 <code>V</code> 以及所有共享与路由专家的 <code>W_up</code> 留在 <strong>Data Bus</strong>。</p>
+
+<p>在先导的小规模 MoE 探针实验（<code>220M-A134M</code>，8 专家 top-2，Latent Feedback 设定）中，总线分离相对 MoE Latent Feedback 基线带来了 <strong><code>-0.0233 NLL / -0.0233 Macro BPB</code></strong> 的净收益，甚至超过了同激活参数量 <code>134M</code> 稠密模型上的增益（<code>-0.0225 NLL / -0.0185 BPB</code>）。对路由器权重的分析解释了背后的原因：<code>W_router</code> 自发学出了一种<strong>“词法 + 语境混合路由”</strong>（同时把 <code>27.1%</code> 权重投向浅层词嵌入 $h_0$、把 <code>27.2%</code> 投向动态语境），既需要看清当前 token 的词法身份以挑出对应专家，又需要结合上下文做全局路由。</p>
+
+<p>为了在<strong>标准自回归预训练</strong>与现代<strong>细粒度 128 专家 MoE</strong> 上给出更干净的正面验证，我们正在十亿级规模上完成 <code>Block AttnRes</code> 与 <code>Harvard AttnRes</code> 的同算力对照（表 6，终值将于训练结束后补全）：</p>
+
+<div class="table-wrap wide">
+  <table>
+    <thead>
+      <tr>
+        <th>MoE 规模</th>
+        <th>架构方案</th>
+        <th class="num">Val NLL (↓)</th>
+        <th class="num">Macro BPB (↓)</th>
+        <th class="num">Code</th>
+        <th class="num">Math</th>
+        <th class="num">QA</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>1.0B-A135M</code><br><em>(128 专家 top-6, 13.5B)</em></td>
+        <td>MoE + Std Transformer</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>MoE + Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">2.2203</td>
+        <td class="num">0.9792</td>
+        <td class="num">0.5268</td>
+        <td class="num">0.7678</td>
+        <td class="num">1.1005</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>MoE + Harvard AttnRes</strong></td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td><code>3.4B-A286M</code><br><em>(128 专家 top-5, 28.7B)</em></td>
+        <td>MoE + Std Transformer</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td></td>
+        <td>MoE + Block AttnRes<sup class="cite"><a href="#ref-attnres">[3]</a></sup></td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+      <tr class="hl">
+        <td></td>
+        <td><strong>MoE + Harvard AttnRes</strong></td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+        <td class="num">—</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="table-note">表 6：标准自回归预训练下十亿级 128 专家细粒度 MoE 的等算力对照（激活参数配比 $\text{TPP}_{\text{active}} = 100$）。两组规模均在运行中，终值随后补全。</p>
+</div>
+
+<details class="fold">
+  <summary>工程细节：NorMuon 优化器下如何避免 MoE 路由器坍塌</summary>
+  <p>在 NorMuon + AdamW 混合优化器下训练 MoE 时，若把 <code>router.weight</code> 留在高学习率（<code>0.0163</code>）的 AdamW 参数组并配合 <code>sigmoid</code> 路由，路由器权重范数会迅速飙升至 <code>~45</code>，导致 <code>sigmoid</code> 饱和、10/12 层锁死在固定 2 个专家。改为 <strong><code>softmax(logits / √d)</code> 路由 + 将 <code>router.weight</code> 纳入 NorMuon（谱范数稳定锁定在 <code>1.96</code>）+ 零均值无辅助损失负载均衡偏置</strong>后，全部层均实现零死专家的健康均衡。</p>
+</details>
+
+<hr>
+
+<h2>七、统一视角：用Harvard AttnRes看近期架构演进</h2>
+
+<p>站在“<strong>Control Bus 与 Data Bus 物理分离</strong>”的第一性原理高度回看，近期大模型架构领域几条此前各自为战的主线，其实都是同一条底层规律在不同维度上的投影：</p>
+
+<ul>
+  <li><strong>LoopLM 深度循环架构（Huginn<sup class="cite"><a href="#ref-huginn">[10]</a></sup> / Inkling 2 Mini / GLM-5.4）与“共享 Value、重算 Key”</strong>：为什么循环深度模型普遍采用 <code>Prelude + Core×R + Coda</code> 结构，且每次循环都必须做 Input Injection（或借助 AttnRes 回读浅层）？因为多轮循环中的控制更新会迅速冲刷掉当前 token 的静态数据——<strong>Input Injection 本质是在给 Data Bus 续命，<code>Coda</code> 则是宏观版的 <code>LM Head</code> 隔离缓冲</strong>。这也直接解释了 Loop 模型里一个很有意思的经验现象：<strong>多轮循环之间“只共享第 1 轮的 Value、却在每一轮重新计算 Key”几乎不掉点</strong>——因为 <code>V</code> 走的是 Data Bus，承载相对稳定的 token 内容，本来就不该随循环剧烈漂移；而 <code>Q, K</code> 走的是 Control Bus，每轮都要重新寻址匹配，因此必须重算。由此也可直接推导出更干净的 <em>Harvard LoopLM</em>：把 Prelude / $h_0$ 只定向注入 <code>V, W_up</code>，而非盲目混进整条残差流。</li>
+  <li><strong>KV-Cache 压缩浪潮：YOCO<sup class="cite"><a href="#ref-yoco">[11]</a></sup>、浅层 Value 缓存、MLA<sup class="cite"><a href="#ref-mla">[12]</a></sup> 与 <code>K=V</code> 共享</strong>：
+    <ul>
+      <li><strong>为什么 YOCO 与 Gemma 4 可以跨层复用浅层 KV，甚至只缓存更浅层的 Value？</strong>深层残差越靠近顶层，越容易被 <code>LM Head</code> 改写成面向下一词的预测特征；而 <code>V</code> 属于 Data Bus，跨层变化天然小得多，且越靠近浅中层越干净。让深层用当前状态算新 <code>Q</code>（Control）、却去读取浅中层未塌缩的干净 <code>V</code>（Data），本质上就是<strong>跨层版的 Harvard 总线分离</strong>。</li>
+      <li><strong>MLA / <code>K=V</code> 共享并不与总线分离矛盾</strong>：把 <code>K</code> 和 <code>V</code> 压进同一个潜向量 $c_{KV}$ 甚至直接 <code>K=V</code>，看似违背了 <code>Q, K</code> 与 <code>V</code> 的划分，但表 3 的消融已经证实——<code>Q</code> 必须站 Control、<code>V</code> 必须站 Data，而 <strong><code>K</code> 是可灵活站队的桥梁</strong>（仅让 <code>Q, W_gate</code> 进 Control 而把 <code>K</code> 留在 Data Bus，仍保住了 <strong>93%</strong> 的全部收益：<code>1.0839</code> vs <code>1.0826</code>）。这直接给出了<strong>零额外 KV Cache 的 Harvard MLA 方案</strong>：Control Bus 喂 <code>Q + k_rope + W_gate + W_router</code>，Data Bus 喂 <code>c_KV + W_up</code>；并且<strong>在 MLA 上做解耦时，可以直接在解码出的 Value 端叠加词嵌入 $h_0$ 的轻量锚定</strong>，既不增加压缩 KV Cache 体积，又补齐了深层 Data Bus 对静态词义的强需求。</li>
+    </ul>
+  </li>
+  <li><strong>STEM<sup class="cite"><a href="#ref-stem">[5]</a></sup>、ResFormer<sup class="cite"><a href="#ref-resformer">[6]</a></sup> 与 Copy Head / Memory Attention</strong>：Copy Head 搬运的是未失真的当前 token 静态身份；STEM 用词表查表替代 <code>W_up</code>，ResFormer 给深层 <code>V</code> 加浅层残差，分别击中了 Data Bus 两位成员对静态 $h_0$ 的强锚定需求。而我们在第一节测出的 <strong>Linear CKA U 型曲线</strong>（中层降到 <code>0.55</code>、深层反弹到 <code>0.79</code>）恰好指出纯静态查表的上限：中层仍需要上下文融合，用门控把 $h_0$ 与动态 Data Bus 融合（形似 Memory Attention）才是完整解。</li>
+  <li><strong>SPS<sup class="cite"><a href="#ref-sps">[7]</a></sup>：不必在序列维插入 Special Token</strong>：SPS 通过在序列中交错插入 <code>&lt;predict&gt;</code> token 来分离“状态表示”与“下一词预测”，代价是训练与推理算力和 KV Cache 翻倍；Harvard Residuals 指出这两类职责本质就是 Data Bus 与 Control Bus，直接在残差总线维物理分离即可零额外 FLOPs、零 special token 完成解耦。</li>
+  <li><strong>GHC<sup class="cite"><a href="#ref-ghc">[13]</a></sup>：并行计算单元分组与功能角色分轨的正交性</strong>：GHC（Grouped Hyper-Connections）将 Attention Heads 或 FFN Channels 切成多个 group，为每个计算单元分组配独立的残差流读写接口，解决的是接口带宽瓶颈；而 Harvard Residuals 是在<strong>同一个 Head 或同一个 FFN 神经元内部</strong>按功能角色（Control vs Data）分轨。两个维度严格正交，天然可以叠加。</li>
+</ul>
+
+<hr>
+
+<h2>八、已知边界与下一步工作</h2>
+
+<p>把边界和下一步交代清楚，比过度包装结论更重要：</p>
+
+<ol>
+  <li><strong>标准预训练与跨步隐态反馈的清晰边界</strong>：在标准自回归预训练（残差中只有当前 token 信息）下，单拆读端或单扩写端双轨在下游均无收益，必须二者配对（<code>Harvard AttnRes</code>）；配对后模型可以自发分化，不强依赖硬隔离 <code>LM Head</code>。而在引入跨步隐态反馈（Latent Feedback）的异质信号场景中，<strong>显式禁止 Data 端口（<code>V, W_up</code>）读取 $t-1$ 则是不可替代的关键条件</strong>。</li>
+  <li><strong>正在收尾的跨尺度验证</strong>：本文留空的两组大规模实验正在训练中，完成后将直接更新到最终版表格与曲线：(a) <code>778M</code> Dense 完整三条曲线与终版下游评测（表 2）；(b) 十亿级 128 专家细粒度 MoE（<code>1.0B-A135M</code> 与 <code>3.4B-A286M</code>，表 6）。</li>
+  <li><strong>下一步架构演进</strong>：我们将沿着两条正交主线继续推进——一是把当前的层级 Control / Data 分轨与 <strong>Head-level、Expert-level 细粒度残差流</strong>结合（参考 GHC<sup class="cite"><a href="#ref-ghc">[13]</a></sup> 的单元分组思路），让不同注意力头与不同 MoE 专家拥有更精细的读写通路；二是把 <strong>Harvard MLA（Control 喂 <code>Q + k_rope</code>，Data 喂 <code>c_KV</code> 并在 Value 端叠加词嵌入锚定）</strong> 与 <strong>Harvard LoopLM</strong> 在更大规模上完成实测验证。</li>
+</ol>
+
+<hr>
+
+<h2>参考文献</h2>
+
+<ol class="references">
+  <li id="ref-hc">Defa Zhu, Hongzhi Huang, Zihao Huang, Yutao Zeng, Yunyao Mao, Banggu Wu, Qiyang Min, Xun Zhou. <em>Hyper-Connections</em>. <a href="https://arxiv.org/abs/2409.19606" target="_blank" rel="noopener">arXiv:2409.19606</a>.</li>
+  <li id="ref-mhc">DeepSeek-AI. <em>mHC: Manifold-Constrained Hyper-Connections</em>. <a href="https://arxiv.org/abs/2512.24880" target="_blank" rel="noopener">arXiv:2512.24880</a>.</li>
+  <li id="ref-attnres">Kimi Team (Moonshot AI). <em>Attention Residuals</em>. <a href="https://arxiv.org/abs/2603.15031" target="_blank" rel="noopener">arXiv:2603.15031</a>.</li>
+  <li id="ref-gated-attn">Qwen Team. <em>Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free</em>. <a href="https://arxiv.org/abs/2505.06708" target="_blank" rel="noopener">arXiv:2505.06708</a>.</li>
+  <li id="ref-stem"><em>STEM: Scaling Transformers with Embedding Modules</em>. <a href="https://arxiv.org/abs/2601.10639" target="_blank" rel="noopener">arXiv:2601.10639</a>.</li>
+  <li id="ref-resformer">Zhanchao Zhou et al. <em>Value Residual Learning For Alleviating Attention Concentration In Transformers (ResFormer / SVFormer)</em>. <a href="https://arxiv.org/abs/2410.17897" target="_blank" rel="noopener">arXiv:2410.17897</a>.</li>
+  <li id="ref-sps">Giovanni Monea, Nathan Godey, Kianté Brantley, Yoav Artzi. <em>The State-Prediction Separation Hypothesis</em> (<a href="https://arxiv.org/abs/2607.01218" target="_blank" rel="noopener">arXiv:2607.01218</a>); John Langford, Nathan Godey et al. <em>Almost Free State Prediction Separation</em> (<a href="https://arxiv.org/abs/2609.03807" target="_blank" rel="noopener">arXiv:2609.03807</a>).</li>
+  <li id="ref-rd-attnres">Kehan Wang. <em>Role-Decoupled Attention Residuals: Separating Matching and Content Retrieval Across Depth (RD-AttnRes)</em>. <a href="https://arxiv.org/abs/2608.01075" target="_blank" rel="noopener">arXiv:2608.01075</a>.</li>
+  <li id="ref-lf"><em>Latent Feedback Is a Compute and Data Amplifier (LoRM)</em>. <a href="https://arxiv.org/abs/2611.20404" target="_blank" rel="noopener">arXiv:2611.20404</a>.</li>
+  <li id="ref-huginn">Jonas Geiping et al. <em>Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach (Huginn)</em>. <a href="https://arxiv.org/abs/2502.05171" target="_blank" rel="noopener">arXiv:2502.05171</a>.</li>
+  <li id="ref-yoco">Yutao Sun et al. <em>You Only Cache Once: Decoder-Decoder Architectures for Language Models (YOCO)</em>. <a href="https://arxiv.org/abs/2405.05254" target="_blank" rel="noopener">arXiv:2405.05254</a>.</li>
+  <li id="ref-mla">DeepSeek-AI. <em>DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model (MLA)</em>. <a href="https://arxiv.org/abs/2405.04434" target="_blank" rel="noopener">arXiv:2405.04434</a>.</li>
+  <li id="ref-ghc">Tianyu Li, Gao Huang et al. <em>GHC: Expanding Residual Interfaces in Hyper-Connections</em>. <a href="https://arxiv.org/abs/2611.31350" target="_blank" rel="noopener">arXiv:2611.31350</a>.</li>
+</ol>
