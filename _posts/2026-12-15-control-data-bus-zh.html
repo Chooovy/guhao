@@ -9,6 +9,24 @@ math: true
 
 <p class="callout"><strong>核心观点：</strong>在计算机体系结构里，冯·诺依曼瓶颈源于控制与数据共用一条总线，而<strong>哈佛架构（Harvard Architecture）</strong>将控制总线与数据总线物理分离。现代 Transformer 的核心子层（Attention、SwiGLU、Gated Attn、MoE）在数学上全是“控制 × 数据”双端口外设——把残差流升级为物理分离的 <strong>Control Bus（$B_C$）</strong> 与 <strong>Data Bus（$B_D$）</strong>，仅增 <code>+0.03%</code> 参数、<code>0%</code> 额外模型 FLOPs，即可在 <code>60M → 778M</code> 等 TPP 跨尺度上稳定大胜 <code>AttnRes</code>，并自然导出 $O(1)$ CPU 式深度架构 <code>1 Control + K Storage</code>。</p>
 
+<figure class="wide" id="harvard-teaser">
+  <video width="1536" height="1024" style="display:block;width:100%;height:auto" muted loop playsinline controls preload="metadata"
+         poster="{{ '/assets/img/blog/control-data-bus/harvard-residuals-poster.jpg' | relative_url }}"
+         aria-label="标准残差共用一条总线。Harvard Residuals 用深蓝色传递数据，用浅蓝色传递控制信息。">
+    <source src="{{ '/assets/img/blog/control-data-bus/harvard-residuals.mp4' | relative_url }}" type="video/mp4">
+    <img src="{{ '/assets/img/blog/control-data-bus/harvard-residuals-poster.jpg' | relative_url }}" alt="标准残差的单条总线与 Harvard Residuals 的数据、控制双总线">
+  </video>
+</figure>
+<script>
+  (() => {
+    const clip = document.querySelector('#harvard-teaser video');
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      clip.muted = true;
+      clip.play().catch(() => {});
+    }
+  })();
+</script>
+
 <hr>
 
 <h2>一、残差流里的冯·诺依曼瓶颈：现代 Transformer 的外设都是双端口的</h2>
@@ -20,11 +38,11 @@ math: true
 <p>但它们在子层接口处依然保留了一个隐含假设——<strong>每一层是一个单输入函数 $y = F(x)$</strong>，所以只要把输入 $x$ 混合得更丰富就行。然而退后一步看现代 Transformer 核心外设的数学形式，它们根本不是单输入算子，而是标准的<strong>“控制 × 数据”双端口算子</strong>：</p>
 
 $$
-\mathrm{Attention}(x) = \underbrace{\operatorname{softmax}\!\left(\frac{Q(x)\,K(x)^\top}{\sqrt{d_h}}\right)}_{\color{#5B43D6}{\text{Control：计算权重}}} \cdot \underbrace{V(x)}_{\color{#2454C6}{\text{Data：提供内容}}}
+\mathrm{Attention}(x) = \underbrace{\operatorname{softmax}\!\left(\frac{Q(x)\,K(x)^\top}{\sqrt{d_h}}\right)}_{\color{#0876A7}{\text{Control：计算权重}}} \cdot \underbrace{V(x)}_{\color{#2454C6}{\text{Data：提供内容}}}
 $$
 
 $$
-\mathrm{SwiGLU / MoE}(x) = \underbrace{\operatorname{Router}(x) \cdot \operatorname{SiLU}\!\big(W_{\mathrm{gate}}\, x\big)}_{\color{#5B43D6}{\text{Control：选专家 / 开开关}}} \odot \underbrace{\big(W_{\mathrm{up}}\, x\big)}_{\color{#2454C6}{\text{Data：提供内容}}}
+\mathrm{SwiGLU / MoE}(x) = \underbrace{\operatorname{Router}(x) \cdot \operatorname{SiLU}\!\big(W_{\mathrm{gate}}\, x\big)}_{\color{#0876A7}{\text{Control：选专家 / 开开关}}} \odot \underbrace{\big(W_{\mathrm{up}}\, x\big)}_{\color{#2454C6}{\text{Data：提供内容}}}
 $$
 
 <p>这说明 Transformer 内部天然存在两条职责互斥的总线，就像计算机从冯·诺依曼迈向<strong>哈佛架构（Harvard Architecture）</strong>一样需要物理分离：</p>
@@ -34,24 +52,30 @@ $$
   <li><strong>Data Bus（数据总线，$B_D$）</strong>：服务于 <code>V, W_up</code> 等线性搬运内容的投影。它承载“当前 token $t$ 自己是什么”的信息——既需要中层语境，又强依赖静态词嵌入 $h_0$，一旦混入深层的下一词预测态，搬运出的内容就会失真。</li>
 </ul>
 
-<figure class="wide">
-  <img src="{{ '/assets/img/blog/control-data-bus/fig0_harvard_residuals.svg' | relative_url }}" alt="Harvard Residuals: Standard Von Neumann Residual Bus vs Decoupled Control & Data Buses">
-  <figcaption><strong>图 1：从冯·诺依曼单总线到 Harvard Residuals。</strong>左：标准残差总线中，Control 端口与 Data 端口被迫从同一条残差主干读取混合状态 $x$，并写回直面 <code>LM Head</code> 的同一条通路；右：Harvard Residuals 将残差流物理拆为 <strong>Data Bus（$B_D$，钴蓝：纯数据内容、锚定 $h_0$、与 <code>LM Head</code> 隔离）</strong> 与 <strong>Control Bus（$B_C$，靛紫：控制与预测、唯一对接 <code>LM Head</code>）</strong>，各子层独立读取对应总线并按通道门控 $w_D, w_C$ 写回。</figcaption>
+<figure class="wide" id="fig-1">
+  <img src="{{ '/assets/img/blog/control-data-bus/fig1_harvard_katex.svg' | relative_url }}" width="1600" height="1312" style="width:100%;height:auto" alt="左侧的所有投影共用同一条残差流。右侧 V 和 Up 读取数据流，Q、K 和 Gate 读取控制流，只有控制流连接 LM Head。">
+  <figcaption><strong>图 1　从单条残差流到 Harvard Residuals。</strong>从下往上读。左侧，所有投影共享同一个输入。右侧，V 和 Up 从深蓝色的 Data Bus 读取内容，Q、K 和 Gate 从浅蓝色的 Control Bus 读取控制信息。每个子层的输出分别加权写回两条流，只有 Control Bus 连接 LM Head。</figcaption>
 </figure>
 
-<p>为了验证 Transformer 内部是不是真的在“暗中”需要这两条总线，我们在标准的 12 层 <code>134M</code> 模型上做了一个很直接的探针实验：<strong>彻底放开单输入 $y = F(x)$ 的限制，让每个投影（Attention 的 <code>Q, K, V</code>，SwiGLU 的 <code>W_gate, W_up</code>）都通过 Attention Residuals 自由选择并混合历史各层的隐状态 $\{h_0, h_1, \dots, h_{\text{cur}}\}$。</strong>所有读取器从完全对称的零初始化起步，不加任何人为偏置，只靠语言模型损失自己学，看看它们最终各自会去读哪里（图 2）。</p>
+<p><strong>如果每个投影都能自己选输入，它们会选同一层吗？</strong>我们在一个 12 层、1.34 亿参数的自回归模型上做了实验。把一个 token 刚进入模型时的向量记作 $h_0$，下文称它为原始词向量。随着层数增加，模型会把上下文信息逐步写进这个向量。</p>
 
-<p>结果非常清晰地裂成了两派：</p>
+<p>我们让注意力层的 $Q$、$K$、$V$ 和前馈层的 $W_{\mathrm{up}}$、$W_{\mathrm{gate}}$ 各自学习一组权重，用来混合原始词向量和已有的各层表示。这种跨层读取方法叫 Attention Residuals。我们把决定这些权重的参数初始化为零，让每个投影从均匀分配权重开始学习。</p>
+
+<figure class="wide" id="fig-2">
+  <picture style="display:block">
+    <source media="(max-width: 760px)" srcset="{{ '/assets/img/blog/control-data-bus/fig1_cka_probe_mobile.svg' | relative_url }}">
+    <source type="image/svg+xml" srcset="{{ '/assets/img/blog/control-data-bus/fig1_cka_probe.svg' | relative_url }}">
+    <img style="display:block;width:100%;height:auto" src="{{ '/assets/img/blog/control-data-bus/fig1_cka_probe.png' | relative_url }}" alt="V 与原始词向量的相似度从 0.84 降至 0.55，又回升至 0.79，Q 则从 0.70 降至 0.31。除 L8 和 L11 外，Up 分给原始词向量的权重均高于 Gate。">
+  </picture>
+  <figcaption><strong>图 2　提供内容的 V 和 Up，如何利用原始词向量？</strong>Attention 图比较投影输出与原始词向量的相似度（Linear CKA，越高越相似）。灰色虚线表示标准 Transformer 的 V。SwiGLU 图显示各分支分给原始词向量的权重占比。两根柱子分别来自两组独立的权重，合计不必等于 100%。</figcaption>
+</figure>
 
 <ul>
-  <li><strong>在 SwiGLU FFN 中（图 2 右）</strong>：<code>W_gate</code> 在浅中层把 <code>78%–98.5%</code> 的权重稳稳锁在最深的当前隐状态 $h_{\text{cur}}$ 上（投向 $h_0$ 仅 <code>1%–6%</code>）；而 <code>W_up</code> 却自发把 <code>65%–86%</code> 的权重直接指回了最底层的词嵌入 $h_0$（如果固定 <code>W_gate</code> 读 $h_{\text{cur}}$、只放开 <code>W_up</code>，它在连续 11 层里更是把 <code>58%–94%</code> 的权重直指 $h_0$）。</li>
-  <li><strong>在 Attention 中（图 2 左）</strong>：我们进一步在 2,048 个验证集 token 上，用对正交旋转不变的 <strong>Linear CKA</strong> 衡量每层 <code>Q, K, V</code> 投影输出与 $h_0$ 的相关性。哪怕在标准单流 Transformer 里（三者吃的是同一个 $x$），<code>V</code> 也在拼命从共享残差中抢救 $h_0$，只是到了深层 L8–L11 被单流覆写压到了 <code>0.58</code>；一旦放开跨层读取，<strong><code>V</code> 立刻呈现剧烈的 U 型反弹（<code>0.84 → 0.55 → 0.79</code>）——浅层词法拷贝、中层语境融合、深层再次锚定 $h_0$；而 <code>Q</code> 一路单调跌落到 <code>0.31</code></strong>。</li>
+  <li><strong>Attention 中，V 在深层重新接近原始词向量。</strong>我们在验证集的 2,048 个 token 上测量相似度，每四层为一组。V 从中层的 0.55 回升到深层的 0.79，标准模型的 V 在深层只有 0.58。负责计算注意力权重的 Q 和 K 在深层分别为 0.31 和 0.51。这里的 0.79 衡量表示的相似程度，不能解读为 V 有 79% 的输入来自原始词向量。</li>
+  <li><strong>SwiGLU 中，Up 通常给原始词向量更高的权重。</strong>例如在 L0，提供内容的 Up 分给原始词向量 85.7% 的权重，负责控制信息流量的 Gate 只分给它 2.3%。12 层中只有 L8 和 L11 的 Gate 高于 Up。在另一组对照实验中，我们固定 Gate 只读当前层输入，让 Up 自由选择。前 11 层中，Up 分给原始词向量的权重为 57.8% 至 94.2%，最后一层降至 20.3%。</li>
 </ul>
 
-<figure class="wide">
-  <img src="{{ '/assets/img/blog/control-data-bus/fig1_cka_probe.png' | relative_url }}" alt="Standard autoregressive probe: Attention Linear CKA and SwiGLU FFN W_gate vs W_up h0 weights">
-  <figcaption><strong>图 2：放开 $y=F(x)$ 限制后，标准自回归模型自发分化出控制与数据两条线路（134M, 12 层）。</strong>左（Attention）：放开跨层混合后，<code>V</code> 与词嵌入 $h_0$ 的 Linear CKA 在深层 L8–L11 反弹至 <code>0.79</code>（单流仅 <code>0.58</code>），而 <code>Q</code> 单调跌至 <code>0.31</code>。右（SwiGLU FFN）：从完全对称的零初始化出发，<code>W_up</code> 自发将绝大部分权重指回 $h_0$（单放开 <code>W_up</code> 时连续 11 层高达 <code>58%–94%</code>），而 <code>W_gate</code> 则紧盯深层当前态 $h_{\text{cur}}$。</figcaption>
-</figure>
+<p><strong>提供内容的分支和决定如何使用内容的分支，对输入的需求不同。</strong>这正是我们为它们分别设计 Data Bus 和 Control Bus 的动机。</p>
 
 <hr>
 
@@ -80,7 +104,7 @@ $$
 <p>只有将<strong>读端 5 角色解耦</strong>与<strong>写端双轨</strong>端到端配对，两条总线才能从写到读真正贯通。在 <strong>Harvard AttnRes</strong> 中，每个子层在产出更新量 $u$ 后，仅通过两个 $d$ 维可学习通道向量 $w_D, w_C \in \mathbb{R}^d$ 将更新分流写回两条并行总线（参数仅多 <code>+0.03%</code>，模型 FLOPs 增加 <code>0%</code>）：</p>
 
 $$
-B_D \leftarrow B_D + \color{#2454C6}{w_D} \odot u, \qquad B_C \leftarrow B_C + \color{#5B43D6}{w_C} \odot u
+B_D \leftarrow B_D + \color{#2454C6}{w_D} \odot u, \qquad B_C \leftarrow B_C + \color{#0876A7}{w_C} \odot u
 $$
 
 <p>尽管 $w_D, w_C$ 起步时完全对称，训练收敛后模型自发学出了高度清晰的分工：<strong>Attention 偏向往控制轨 $B_C$ 写（写入范数平均是 $B_D$ 的 <code>1.69×</code>），而 MLP 在 L0–L10 全程偏向往数据轨 $B_D$ 写入内容增量，直到最后一层 L11 才骤然翻转 <code>3.41×</code> 冲入 $B_C$ 服务最终预测。</strong>下表的 <code>2 × 2</code> 因子对照干净地证实了这种强超加性协同：</p>
@@ -183,7 +207,7 @@ $$
 
 <p>单尺度的涨点很容易让人担心“是不是小模型过训才有效”，或是“靠堆额外算力换来的”。为此，我们在标准自回归预训练设定下，按固定数据配比（$\text{TPP} = 50$，即每个非词表参数配 50 个单 epoch 无重复训练 token），将模型规模从 <strong><code>60M → 134M → 271M → 778M</code></strong> 放大近 13 倍、全线拉齐超参，正面检验 <strong><code>Std Transformer</code> → <code>Block AttnRes</code> → <code>Harvard AttnRes</code></strong> 在同等计算预算下的真实收益。</p>
 
-<figure class="wide">
+<figure class="wide" id="fig-3">
   <img src="{{ '/assets/img/blog/control-data-bus/fig2_scaling_loss.png' | relative_url }}" alt="Iso-TPP=50 Scaling Curve from 60M to 778M and validation loss curves">
   <figcaption><strong>图 3：等配比（$\text{TPP}=50$）跨尺度 Scaling Law 与验证集 Loss 曲线。</strong>左：从 <code>60M (1.36B tok)</code> 到 <code>271M (10.3B tok)</code>，<code>Harvard AttnRes</code> 在零额外模型 FLOPs 下全尺度稳居最下方。右：<code>271M</code> 与 <code>778M</code> 验证集 Loss 轨迹（完整终版图将在 <code>778M</code> 三条曲线全部跑完后更新）。</figcaption>
 </figure>
@@ -338,11 +362,16 @@ $$
 
 <hr>
 
-<h2>四、Latent Feedback中的Residual：为什么必须显式隔离 Data Bus</h2>
+<h2>四、Latent Feedback 中的 Residual：为什么必须显式隔离 Data Bus</h2>
 
 <p>在前面两节的标准自回归预训练里，residual中流动的全是当前 token $x_t$ 自己的信息；只要写端拆出两条总线、读端分开角色，模型自由学习就能自发分化（表 1 中自由学 <code>1.1226</code> 已经追平隔离 <code>LM Head</code> 的 <code>1.1220</code>）。</p>
 
 <p>但如果再进一步——引入 <strong>Latent Feedback</strong><sup class="cite"><a href="#ref-lf">[9]</a></sup>，把上一步 $t-1$ 计算完的隐状态直接传给当前步 $t$ 参与计算——残差流里就同时涌入了“上一步的隐状态（$t-1$）”与“当前词本身（$x_t$）”两种异质信号。此时混线冲突会被瞬间放大，<strong>放任自由学习会直接失灵，必须显式限制哪些端口能读 $t-1$</strong>。</p>
+
+<figure class="wide" id="fig-4">
+  <img src="{{ '/assets/img/blog/control-data-bus/harvard_feedback_two_tokens_v2.svg' | relative_url }}" width="1720" height="1312" style="width:100%;height:auto" alt="左侧为上一个 token 的各层，右侧为当前 token。两条虚线都从上一步的输出指向当前的控制流，数据流没有直接接收反馈。">
+  <figcaption><strong>图 4　Latent Feedback 只注入当前 token 的控制流。</strong>沿虚线看，上一步 $t-1$ 的数据流和控制流都可以影响当前步 $t$ 的 Q、K 和 Gate。当前步的 V 和 Up 仍然从自己的数据流读取内容。</figcaption>
+</figure>
 
 <p>我们在 <code>134M</code> 规模、严格对齐参数量的前提下，从单轨基线逐步拆出“谁能读 $t-1$”以及“跨步该传哪条轨”（表 3）：</p>
 
@@ -570,11 +599,11 @@ $$
 
 <h3>5.2 跨步隐态反馈（Latent Feedback）：从均值坍塌到追平 $O(L)$</h3>
 
-<p>回到第四节更具挑战性的 Latent Feedback 设定（<code>134M</code>，<code>13.8B</code> tokens），我们逐步排查并修复了标准多流 <code>iHC</code> 的每一处瓶颈（图 4 与表 5）：</p>
+<p>回到第四节更具挑战性的 Latent Feedback 设定（<code>134M</code>，<code>13.8B</code> tokens），我们逐步排查并修复了标准多流 <code>iHC</code> 的每一处瓶颈（<a href="#fig-5">图 5</a> 与表 5）：</p>
 
-<figure class="wide">
+<figure class="wide" id="fig-5">
   <img src="{{ '/assets/img/blog/control-data-bus/fig3_ablation_o1.png' | relative_url }}" alt="2x2 factorial synergy and O(L) vs O(1) Pareto frontier">
-  <figcaption><strong>图 4：读写配对的 <code>2 × 2</code> 超加性协同（左）与 $O(L)$ / $O(1)$ 帕累托对比（右，<code>134M, 13.8B tok</code>）。</strong>在仅用 4 条流的 $O(1)$ 固定显存下，<code>Harvard HC (1C+3S)</code>（<code>1.0933 BPB</code>）便已击败 $O(L)$ Latent Feedback 基线（<code>1.1011</code>）；扩容存储槽至 <code>1C+7S</code>（<code>1.0837</code>）后，在严格 $O(1)$ 显存下追平 $O(L)$ 读端隔离方案（<code>1.0839</code>）。</figcaption>
+  <figcaption><strong>图 5：读写配对的 <code>2 × 2</code> 超加性协同（左）与 $O(L)$ / $O(1)$ 帕累托对比（右，<code>134M, 13.8B tok</code>）。</strong>在仅用 4 条流的 $O(1)$ 固定显存下，<code>Harvard HC (1C+3S)</code>（<code>1.0933 BPB</code>）便已击败 $O(L)$ Latent Feedback 基线（<code>1.1011</code>）；扩容存储槽至 <code>1C+7S</code>（<code>1.0837</code>）后，在严格 $O(1)$ 显存下追平 $O(L)$ 读端隔离方案（<code>1.0839</code>）。</figcaption>
 </figure>
 
 <div class="table-wrap wide">
